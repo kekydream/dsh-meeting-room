@@ -477,6 +477,8 @@ registerProcessor('meeting-capture', MeetingCapture)
       voiceClear: '清空声纹库',
       hubTabTerms: '会议术语',
       autoRecordStarted: '已收到开始记录请求：录音已开启',
+      anotherMeetingRecording: '另一场会议正在录音：麦克风同一时间只能给一场会议。请先在那场会议的面板点「停止」，再开始新的会议。',
+      captureClosed: '录音连接已断开，这一场已自动收尾并保存。',
       stopFinishing: '正在收尾：等待最后几段识别完成…',
       stopRemaining: '剩余',
       stopElapsed: '已等待',
@@ -906,6 +908,8 @@ registerProcessor('meeting-capture', MeetingCapture)
       voiceClear: 'Clear the library',
       hubTabTerms: 'Terms',
       autoRecordStarted: 'Start request received — recording is on',
+      anotherMeetingRecording: 'Another meeting is recording: the microphone serves one meeting at a time. Stop that meeting in its panel first, then start a new one.',
+      captureClosed: 'The recording link was lost; this meeting has been finished and saved.',
       stopFinishing: 'Finishing up: waiting for the last cues…',
       stopRemaining: 'left',
       stopElapsed: 'waited',
@@ -2292,6 +2296,14 @@ function periodBucketOf(startedAt, unit) {
       segments: [],
       /** True while this start came from the agent's /record request, not a person's click. */
       autoStart: false,
+      /**
+       * The session whose meeting the fields above describe — the conversation that is on
+       * screen. A capture writes them only while its own conversation holds this seat; a
+       * panel showing another conversation clears them and shows that conversation's meeting
+       * instead. Before this seat existed, switching conversations while one of them was
+       * recording showed that recording here as if it were this conversation's own meeting.
+       */
+      audience: '',
       listeners: new Set(),
       /** Notify every subscribed panel that recorder state moved. */
       emit() { for (const listener of this.listeners) listener() },
@@ -2301,6 +2313,56 @@ function periodBucketOf(startedAt, unit) {
        * @returns the unsubscribe function.
        */
       subscribe(listener) { this.listeners.add(listener); return () => { this.listeners.delete(listener) } },
+    }
+
+    /**
+     * Write one display field of a live capture (phase, segments, seconds, meetingId…).
+     *
+     * The capture keeps the authoritative copy in `active.view`, so nothing is lost while
+     * another conversation is on screen; the shared recorder is only updated when the
+     * capture's own conversation is the audience (or no panel is, which keeps a remounted
+     * panel of the same conversation in step the way it always was).
+     * @param active - Capture session.
+     * @param field - Recorder field to write.
+     * @param value - Its new value.
+     */
+    function setCaptureField(active, field, value) {
+      active.view[field] = value
+      if (recorder.audience === '' || recorder.audience === active.sessionId) {
+        recorder[field] = value
+        recorder.emit()
+      }
+    }
+
+    /** How often a capture reports in; the host keeps a recording live for far longer. */
+    const CAPTURE_HEARTBEAT_MS = 3000
+
+    /**
+     * Keep the host informed that this page still holds a meeting's capture.
+     *
+     * "Is this meeting recording?" on the host is a writer plus this heartbeat. A capture
+     * that disappears — the page reloads, the panel closes, the microphone never opens —
+     * stops reporting, and the host then closes the writer on its behalf. Without that the
+     * meeting read 录音：进行中 forever and every later 开始记录 in the same conversation was
+     * refused as "already recording". The first beat goes out at once, so the lease covers
+     * the microphone permission prompt too.
+     * @param meetingId - Meeting being captured.
+     * @param onClosed - Called once the host answers that the recording is already closed.
+     * @returns the interval handle; the capture stops it when it releases the microphone.
+     */
+    function keepCaptureAlive(meetingId, onClosed) {
+      let closed = false
+      const beat = () => {
+        void post('/alive', { meetingId }).catch((failure) => {
+          if (closed || failure?.status !== 409) return
+          closed = true
+          clearInterval(timer)
+          onClosed()
+        })
+      }
+      const timer = setInterval(beat, CAPTURE_HEARTBEAT_MS)
+      beat()
+      return timer
     }
 
     /**
@@ -2642,6 +2704,31 @@ function periodBucketOf(startedAt, unit) {
           setError(failure instanceof Error ? failure.message : String(failure))
           return null
         }
+      }, [sessionId])
+
+      // The recorder is shared by every panel, so its fields describe whichever conversation
+      // is on screen. This panel claims that seat for its own session whenever it mounts or
+      // the session changes. A meeting that is recording in ANOTHER conversation keeps its
+      // state to itself (the capture holds it in `active.view` until its own panel returns),
+      // and nothing of the conversation shown before — its transcript, its meeting id, its
+      // clock, its "recording" state — stays on screen for this conversation's panel to act
+      // on. Before this, a panel could show another conversation's live meeting as its own.
+      React.useEffect(() => {
+        recorder.audience = sessionId
+        const active = recorder.active
+        if (active !== null && active.sessionId === sessionId) {
+          // Back to the conversation that is recording: its capture is shown again.
+          Object.assign(recorder, active.view)
+        } else {
+          recorder.phase = 'idle'
+          recorder.segments = []
+          recorder.seconds = 0
+          recorder.startedAt = 0
+          recorder.meetingId = ''
+          recorder.audioName = ''
+        }
+        recorder.emit()
+        return () => { if (recorder.audience === sessionId) recorder.audience = '' }
       }, [sessionId])
 
       React.useEffect(() => { void adopt() }, [adopt])
@@ -3868,6 +3955,9 @@ function periodBucketOf(startedAt, unit) {
         const active = recorder.active
         if (active === null) return
         recorder.active = null
+        // The host closes a recording whose capture stops reporting in, so the report must
+        // stop exactly when the capture does — not while a stopped meeting still shows.
+        clearInterval(active.heartbeat)
         try {
           clearInterval(active.ticker)
           active.node.port.onmessage = null
@@ -3885,6 +3975,24 @@ function periodBucketOf(startedAt, unit) {
       // Deliberately no release-on-unmount: the capture belongs to the recorder, not to
       // this panel, so navigating away or closing the dock keeps the meeting running.
       // Stop is the only path that releases the microphone.
+
+      /**
+       * The host ended this meeting's recording on its own: /alive answered that the
+       * recording is closed. The microphone is let go, the meeting is shown as stopped and
+       * saved, and the record is read back — nothing is captured into a file nobody writes.
+       * @param meetingIdOfCapture - Meeting the closed capture was recording.
+       */
+      const endedRemotely = React.useCallback(async (meetingIdOfCapture) => {
+        const active = recorder.active
+        if (active === null || active.meetingId !== meetingIdOfCapture) return
+        active.stopping = true
+        await release()
+        setCaptureField(active, 'phase', 'idle')
+        setStoppedAt(Date.now())
+        setFinishing(null)
+        setNote(t('captureClosed'))
+        await adopt()
+      }, [adopt, release, t])
 
       /**
        * Send the buffered audio as one cue and fold the reply into panel state.
@@ -3905,12 +4013,12 @@ function periodBucketOf(startedAt, unit) {
           offset += part.length
         }
         const pcm = toPcm16(merged, active.audio.sampleRate)
-        setPhase('transcribing')
+        setCaptureField(active, 'phase', 'transcribing')
         try {
           const reply = await post('/chunk', { meetingId: active.meetingId, pcm: base64(pcm) })
-          setSegments(reply.segments)
-          setSeconds(reply.seconds)
-          if (typeof reply.audioName === 'string') setAudioName(reply.audioName)
+          setCaptureField(active, 'segments', reply.segments)
+          setCaptureField(active, 'seconds', reply.seconds)
+          if (typeof reply.audioName === 'string') setCaptureField(active, 'audioName', reply.audioName)
           if (Array.isArray(reply.points)) setPoints(reply.points)
           if (Array.isArray(reply.tasks)) setTasks(reply.tasks)
           // A voice can appear mid-meeting, so the naming row follows the cue stream.
@@ -3937,7 +4045,7 @@ function periodBucketOf(startedAt, unit) {
         } catch (failure) { const msg = failure instanceof Error ? failure.message : String(failure); setError(msg); if (msg.indexOf('\u8bed\u97f3\u6a21\u578b\u5c1a\u672a\u4e0b\u8f7d') !== -1) setSpeech((c) => ({ ...c, ready: false }))
         } finally {
           active.inflight = false
-          if (recorder.active === active) setPhase(active.stopping ? 'transcribing' : 'recording')
+          if (recorder.active === active) setCaptureField(active, 'phase', active.stopping ? 'transcribing' : 'recording')
           if (!active.stopping && shouldFlush(active)) void flush(active)
         }
       }, [])
@@ -3948,7 +4056,9 @@ function periodBucketOf(startedAt, unit) {
        * `start()` (a new meeting) and `resume()` (the one that just stopped) both land here, so
        * the permission prompt, the worklet and the flush loop exist exactly once.
        * @param created - host reply to /start or /resume.
-       * @param options - `continue`: keep the segments and the clock this meeting already has.
+       * @param options - `continue`: keep the segments and the clock this meeting already
+       *   has; `heartbeat`: the lease timer started right after /start, which lives exactly
+       *   as long as this capture.
        */
       const beginCapture = React.useCallback(async (created, options) => {
         const continuing = options?.continue === true
@@ -3989,6 +4099,11 @@ function periodBucketOf(startedAt, unit) {
           stopping: false,
           // A paused capture drops what a pause would otherwise record (§5.6).
           paused: false,
+          // Which conversation this recording belongs to, and the display state the capture
+          // writes: the shared recorder only mirrors them while that conversation is on screen.
+          sessionId,
+          view: {},
+          heartbeat: options?.heartbeat,
         }
         recorder.active = active
         node.port.onmessage = (event) => {
@@ -4009,7 +4124,7 @@ function periodBucketOf(startedAt, unit) {
         // count without leaving a gap in the recording (§5.6).
         active.ticker = setInterval(() => {
           if (active.paused === true) return
-          setSeconds(Math.round(active.captured / active.audio.sampleRate))
+          setCaptureField(active, 'seconds', Math.round(active.captured / active.audio.sampleRate))
         }, 1000)
         setPaused(false)
         pausedAt.current = 0
@@ -4026,6 +4141,15 @@ function periodBucketOf(startedAt, unit) {
         setMeetingId(created.meetingId)
         setAudioName(typeof created.audioName === 'string' ? created.audioName : '')
         setPhase('recording')
+        // The capture's own copy of what it just put on screen, for when its panel comes back.
+        Object.assign(active.view, {
+          phase: 'recording',
+          segments: continuing ? recorder.segments : [],
+          seconds: continuing ? Math.round(priorSeconds) : 0,
+          startedAt: created.startedAt ?? Date.now(),
+          meetingId: created.meetingId,
+          audioName: typeof created.audioName === 'string' ? created.audioName : '',
+        })
         // Recording belongs to this Session: show that conversation in the main panel and
         // this meeting's record in the right column, whatever was in front before.
         try {
@@ -4044,6 +4168,13 @@ function periodBucketOf(startedAt, unit) {
       const start = React.useCallback(async () => {
         setError('')
         setNote('')
+        if (recorder.active !== null && recorder.active.sessionId !== sessionId) {
+          // The microphone serves one meeting at a time, and it is busy in another
+          // conversation. Starting here used to open a second capture behind that one's
+          // back and lose the first; now it says why nothing starts.
+          setError(t('anotherMeetingRecording'))
+          return
+        }
         if (speech.ready !== true) {
           // One click covers the whole chain: enable the voice-input bundle if it is off,
           // download the model if it is missing, then start recording once it is ready.
@@ -4066,19 +4197,32 @@ function periodBucketOf(startedAt, unit) {
         try {
           // Read here, not at the top: a start that first waits for the model keeps the flag for
           // the run that actually reaches the host. `auto` stops the host from prompting the
-          // agent again when the agent is the one that asked for this start.
+          // agent again when the agent is the one that asked for this start. `lease` tells the
+          // host to expect the capture's heartbeat, so a capture that never starts (or one
+          // whose page goes away) cannot leave the meeting reading 录音：进行中 forever.
           const auto = recorder.autoStart === true
           recorder.autoStart = false
-          const created = await post('/start', { sessionId, terms: termsText, auto })
+          const created = await post('/start', { sessionId, terms: termsText, auto, lease: true })
           // A fresh meeting is no longer the one that stopped, so 继续记录 must go away.
           setStoppedAt(0)
-          await beginCapture(created, {})
+          // The host has a writer open from here on; the heartbeat vouches for the capture.
+          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) })
+          try {
+            await beginCapture(created, { heartbeat })
+          } catch (failure) {
+            // The microphone (or the audio context) failed after /start: give the capture
+            // back. A writer left open here kept the next 开始记录 in this conversation
+            // refused as "already recording" — the reason a new meeting could never start.
+            clearInterval(heartbeat)
+            await post('/release', { meetingId: created.meetingId }).catch(() => undefined)
+            throw failure
+          }
         } catch (failure) {
           await release()
           setPhase('idle')
           setError(failure instanceof Error ? failure.message : String(failure))
         }
-      }, [beginCapture, prepareSpeech, release, sessionId, termsText, speech.ready])
+      }, [beginCapture, endedRemotely, prepareSpeech, release, sessionId, t, termsText, speech.ready])
 
       /**
        * Continue the meeting that just stopped: the one-click way back from a mistaken Stop.
@@ -4091,6 +4235,10 @@ function periodBucketOf(startedAt, unit) {
         if (meetingId === '') return
         setError('')
         setNote('')
+        if (recorder.active !== null && recorder.active.sessionId !== sessionId) {
+          setError(t('anotherMeetingRecording'))
+          return
+        }
         if (speech.ready !== true) {
           pendingResume.current = true
           setPendingStart(true)
@@ -4104,17 +4252,27 @@ function periodBucketOf(startedAt, unit) {
           console.warn('meeting-room: could not take over the frame for the meeting', failure)
         }
         try {
-          const created = await post('/resume', { meetingId })
+          // A continued recording reports in like a new one (`lease`); its heartbeat lives as
+          // long as the capture. Should the microphone fail, the reopened writer is closed
+          // again by stopping the meeting, which keeps everything recorded so far.
+          const created = await post('/resume', { meetingId, lease: true })
           setStoppedAt(0)
           setStopArmed(false)
-          await beginCapture(created, { continue: true })
+          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) })
+          try {
+            await beginCapture(created, { continue: true, heartbeat })
+          } catch (failure) {
+            clearInterval(heartbeat)
+            await post('/stop', { meetingId: created.meetingId }).catch(() => undefined)
+            throw failure
+          }
           setNote(t('resumedNote'))
         } catch (failure) {
           await release()
           setPhase('idle')
           setError(failure instanceof Error ? failure.message : String(failure))
         }
-      }, [beginCapture, meetingId, prepareSpeech, release, speech.ready, t])
+      }, [beginCapture, endedRemotely, meetingId, prepareSpeech, release, sessionId, speech.ready, t])
 
       // A pending start fires the moment the model reports ready — no second click, and
       // no dialog asking again. Cancelling the intent (below) clears the flag first.
@@ -4129,6 +4287,20 @@ function periodBucketOf(startedAt, unit) {
         }
       }, [pendingStart, speech.ready, phase, resume, start])
 
+      // When this panel was last busy starting or stopping a meeting, as `{ from, to }`. A
+      // start request that arrived inside that window waited for this panel to come free; it
+      // is not an old request that happens to be lying around.
+      const busyWindow = React.useRef({ from: 0, to: 0 })
+      const busySince = React.useRef(0)
+      React.useEffect(() => {
+        if (phase !== 'idle') {
+          if (busySince.current === 0) busySince.current = Date.now()
+        } else if (busySince.current !== 0) {
+          busyWindow.current = { from: busySince.current, to: Date.now() }
+          busySince.current = 0
+        }
+      }, [phase])
+
       // The agent can ask the panel to start recording (meeting-scribe: "开始记录" with no
       // naming step). The microphone belongs to the browser, so the panel carries it out
       // here with the same start() the button uses — permission prompt, model preparation
@@ -4138,15 +4310,24 @@ function periodBucketOf(startedAt, unit) {
         if (viewed !== null) return undefined
         const timer = setInterval(() => {
           void (async () => {
-            if (phase !== 'idle' || recorder.active !== null) return
+            if (phase !== 'idle') return
             try {
               const value = await get(`/record?sessionId=${encodeURIComponent(sessionId)}`)
               const request = typeof value.request === 'number' ? value.request : 0
               if (request <= 0) return
               await post('/record', { sessionId })
               // An old request (a panel that was closed for a while) must not start a
-              // meeting after the fact: it expires quietly.
-              if (Date.now() - request > 120_000) return
+              // meeting after the fact: it expires quietly. Unless it arrived while this
+              // panel was still finishing the previous meeting's stop: that one waited.
+              const waitedOut = busyWindow.current.from <= request && request <= busyWindow.current.to
+              if (Date.now() - request > 120_000 && !waitedOut) return
+              // Another conversation's meeting holds the microphone. The request is consumed
+              // and the reason shown: leaving it unclaimed here is what made 开始记录 in a
+              // second conversation look like nothing at all had happened.
+              if (recorder.active !== null && recorder.active.sessionId !== sessionId) {
+                setNote(t('anotherMeetingRecording'))
+                return
+              }
               recorder.autoStart = true
               await start()
               if (recorder.active !== null) setNote(t('autoRecordStarted'))
@@ -4193,7 +4374,9 @@ function periodBucketOf(startedAt, unit) {
         // finished meeting cannot be "resumed" (§5.6).
         setPaused(false)
         pausedAt.current = 0
-        setPhase('transcribing')
+        // A stop can take minutes on a long meeting; its progress belongs to the capture, so
+        // it stays with the capture's own conversation even if the person switches away.
+        setCaptureField(active, 'phase', 'transcribing')
         // Draining the last cues and re-labelling the whole recording takes a while on a
         // long meeting — minutes on a two-hour one. The notice is sticky (no auto-fade)
         // and counts elapsed time, so it lasts exactly as long as the work does.
@@ -4230,9 +4413,9 @@ function periodBucketOf(startedAt, unit) {
           await release()
           const reply = await post('/stop', { meetingId: active.meetingId })
           clearInterval(ticker)
-          setSegments(reply.segments)
-          setSeconds(reply.seconds)
-          if (typeof reply.audioName === 'string') setAudioName(reply.audioName)
+          setCaptureField(active, 'segments', reply.segments)
+          setCaptureField(active, 'seconds', reply.seconds)
+          if (typeof reply.audioName === 'string') setCaptureField(active, 'audioName', reply.audioName)
           // The WAV was just patched shut (and may have grown since a continue): drop the
           // player's cached bytes so playback reflects the file on disk.
           setAudioRev((value) => value + 1)
@@ -4252,7 +4435,7 @@ function periodBucketOf(startedAt, unit) {
           setStoppedAt(0)
           setError(failure instanceof Error ? failure.message : String(failure))
         }
-        setPhase('idle')
+        setCaptureField(active, 'phase', 'idle')
       }, [dismissToast, flush, release, t, toast, updateToast])
 
       /**
@@ -7993,6 +8176,31 @@ function periodBucketOf(startedAt, unit) {
           const timer = window.setInterval(() => { void watchPendingStart() }, 2000)
           return () => window.clearInterval(timer)
         }, 'meeting-room: pending start watcher')
+
+        /**
+         * A page that goes away takes its capture with it — a reload, a closed window — and
+         * cannot press Stop. It hands the recording back on the way out, so the host finishes
+         * the meeting at once instead of finding out fifteen seconds later that the capture
+         * stopped reporting in. `keepalive` lets this one small request leave during unload.
+         */
+        ctx.effect(() => {
+          const onPageHide = () => {
+            const active = recorder.active
+            if (active === null) return
+            try {
+              void fetch(`${PREFIX}/release`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ meetingId: active.meetingId }),
+                keepalive: true,
+              }).catch(() => undefined)
+            } catch {
+              // The page is already going; the host's lease expires the recording instead.
+            }
+          }
+          window.addEventListener('pagehide', onPageHide)
+          return () => window.removeEventListener('pagehide', onPageHide)
+        }, 'meeting-room: release capture on page hide')
 
         /**
          * Submit a prompt carrying one drawing into a session, so handwriting recognition

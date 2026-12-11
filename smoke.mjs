@@ -627,14 +627,39 @@ check('收尾进度同时显示在按钮下方且保留右下角提示', clientS
 check('停止需要二次确认，且可以继续同一场会议', clientSource.includes('const armStop')
   && clientSource.includes("t('stopConfirm')") && clientSource.includes("t('stopConfirmHint')")
   && clientSource.includes('const resumable =')
-  && clientSource.includes("t('resumeMeeting')") && clientSource.includes("post('/resume', { meetingId })")
-  && clientSource.includes('beginCapture(created, { continue: true })'))
+  && clientSource.includes("t('resumeMeeting')") && clientSource.includes("post('/resume', { meetingId, lease: true })")
+  && clientSource.includes('beginCapture(created, { continue: true, heartbeat })'))
 // 二次确认还要挡住「双击」：确认窗口内忽略再点；停止是次要按钮、暂停是主按钮，确认态用危险色。
 check('停止确认挡住双击，并按危险级配色', clientSource.includes('STOP_ARM_DELAY_MS')
   && clientSource.includes('stopArmedAt.current')
   && clientSource.includes('styles.buttonDanger') && clientSource.includes('styles.buttonQuiet')
   && clientSource.includes('styles.buttonPrimary')
   && clientSource.includes("'aria-live': 'polite'"))
+// 会议之间的隔离（用户反馈「每个会议之间隔离不到位」）：共享的录音状态只描述屏幕上那个
+// 会话的会议；采集期间向宿主报到，页面离开或麦克风打不开时把录音交还。
+check('面板只显示本会话的会议，别的会话在录音时不再串场', clientSource.includes('recorder.audience = sessionId')
+  && clientSource.includes('Object.assign(recorder, active.view)')
+  && clientSource.includes('function setCaptureField')
+  && clientSource.includes('active.sessionId !== sessionId'))
+check('采集期间向宿主报到，页面离开时交还录音', clientSource.includes("post('/alive'")
+  && clientSource.includes('lease: true') && clientSource.includes("'pagehide'")
+  && clientSource.includes('/release') && clientSource.includes('keepalive: true'))
+check('麦克风打不开时交还刚开的会议，不在别的会议录音时盲目开始',
+  clientSource.includes("post('/release', { meetingId: created.meetingId })")
+  && clientSource.includes("t('anotherMeetingRecording')") && clientSource.includes('busyWindow'))
+// 每场新会议从 S1 重新认人：上一场的发言人库不能拿来匹配这一场的人。
+check('每场新会议开始时清空上一场的发言人库', (await fs.readFile(join(here, 'host-routes.js'), 'utf8')).includes('resetSpeakerGallery()')
+  && (await fs.readFile(join(here, 'speaker-worker.js'), 'utf8')).includes('request.reset === true')
+  && (await fs.readFile(join(here, 'speaker-worker.js'), 'utf8')).includes('gallery.remove(name)'))
+// 整理循环里的每次读写都带本场会议 id：上一场的收尾不能写进刚开的新一场。
+const scribeSkillEarly = await import(`${plugin}/skill-meeting-scribe.js`)
+check('meeting-scribe 的整理循环按会议 id 读写，提醒只认本场的那一个',
+  scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('meetingId:"<本场会议 id>"')
+  && scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('target.sessionId')
+  && Object.values(scribeSkillEarly).some((value) => typeof value === 'string' && value.includes('meetingId:"{meetingId}"')))
+check('开始录音被别的会议占用时，技能要求说明情况而不是重复请求',
+  scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('另一场会议正在录音')
+  && scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('不要重复请求'))
 
 // 误点停止之后：同一场会议继续写，音频追加在原来那段后面，而不是另开一个空会议。
 const resumeStart = await call('/start', { sessionId: 'session-resume' }, 'POST')
@@ -660,6 +685,96 @@ const notesOnly = await call('/ensure', { sessionId: 'session-resume-notes' }, '
 const noAudio = await call('/resume', { meetingId: notesOnly.value.meetingId }, 'POST')
 check('没有录音的会议不能「继续」，会给出可操作提示', noAudio.status === 409
   && String(noAudio.value.error).includes('开始记录'))
+
+// ---------------------------------------------------------------------------
+// 7f-2. 录音租约：一场会议停止以后，下一场必须开得起来
+// ---------------------------------------------------------------------------
+// 用户反馈：「一次会议停止以后，再用 skill 启动新的会议，始终没有新的录音出现」。
+// 根因不在「停止」这一步，而在宿主判断「是否在录音」的方式：只看 WAV 句柄有没有关，
+// 而只有浏览器面板能关它。页面刷新、面板关闭、或 /start 之后麦克风没打开，都会留下一个
+// 永远开着的句柄——这场会议从此一直回报「录音：进行中」，同一对话里再发开始请求就被
+// 「录音已经在进行中」拒绝。现在面板采集期间每隔几秒报到（租约），没人报到的录音由宿主
+// 收尾；麦克风没打开时面板把刚开的会议交还。
+const leaseAgent = { agent: { session: { id: 'session-lease' } } }
+sessions.ensureMeetingForSession(ctx, { id: 'session-lease', header: { createdAt: started } })
+const leaseStart = await call('/start', { sessionId: 'session-lease', auto: true, lease: true }, 'POST')
+const leaseMeeting = meetings.get(leaseStart.value.meetingId)
+check('申请了租约的开始，在有效期内核算为录音中', leaseMeeting.captureLease === true
+  && sessions.captureIsLive(leaseMeeting) === true && sessions.liveCaptures().includes(leaseMeeting))
+check('报到的录音按「进行中」回报', tools.meetingSession({ action: 'status' }, leaseAgent, ctx).includes('录音：进行中'))
+// 冒烟里没有识别服务：/chunk 在识别处报错，但音频在识别之前就已落盘。
+await call('/chunk', { meetingId: leaseMeeting.id, pcm: Buffer.alloc(3200, 7).toString('base64') }, 'POST')
+const aged = Date.now() + constants.CAPTURE_LEASE_MS + 1
+check('超过租约没有人报到的录音不再算进行中', sessions.captureIsLive(leaseMeeting, aged) === false
+  && sessions.staleCaptures(aged).includes(leaseMeeting))
+await call('/alive', { meetingId: leaseMeeting.id }, 'POST')
+check('面板每次报到都给租约续期', leaseMeeting.captureSeenAt >= leaseStart.value.startedAt)
+// 页面带着麦克风走了，再也没有报到。
+leaseMeeting.captureSeenAt -= constants.CAPTURE_LEASE_MS + 1000
+const nextMeeting = tools.meetingSession({ action: 'record' }, leaseAgent, ctx)
+check('录音连接断开后，下一次开始请求不再被「已在录音」拒绝', nextMeeting.includes('已请求开始录音')
+  && nextMeeting.includes('上一场的录音连接已经断开') && leaseMeeting.audioHandle === undefined)
+await new Promise((resolve) => setTimeout(resolve, 150))
+const leaseWav = await fs.readFile(join(exportDirectory(), leaseMeeting.audioName))
+check('断开的录音被收尾：文件保留、WAV 头补写完整', meetings.has(leaseMeeting.id) && leaseWav.length === 44 + 3200
+  && leaseWav.readUInt32LE(40) === 3200 && leaseWav.readUInt32LE(4) === 36 + 3200)
+const afterDetach = tools.meetingSession({ action: 'status' }, leaseAgent, ctx)
+check('收尾后的会议回报「已停止」', afterDetach.includes('录音：已停止') && !afterDetach.includes('录音：进行中'))
+await call('/record', { sessionId: 'session-lease' }, 'POST')
+check('会议记录里不写入租约字段', !persistence.recordOf(leaseMeeting).includes('captureSeenAt')
+  && !persistence.recordOf(leaseMeeting).includes('captureLease'))
+
+// 麦克风没打开：/start 已经开了会议，面板把这场交还，不留一条空记录。
+const phantomAgent = { agent: { session: { id: 'session-phantom' } } }
+tools.meetingSession({ action: 'create' }, phantomAgent, ctx)
+const phantomStart = await call('/start', { sessionId: 'session-phantom', auto: true, lease: true }, 'POST')
+const phantomMeeting = meetings.get(phantomStart.value.meetingId)
+const phantomWav = join(exportDirectory(), phantomStart.value.audioName)
+const released = await call('/release', { meetingId: phantomMeeting.id }, 'POST')
+check('麦克风没打开的会议被交还，不留空记录', released.status === 200 && released.value.released === true
+  && meetings.has(phantomMeeting.id) === false)
+await new Promise((resolve) => setTimeout(resolve, 150))
+check('交还的空录音文件被删除', await fs.access(phantomWav).then(() => false).catch(() => true))
+check('交还之后同一场对话可以立刻重新开始', tools.meetingSession({ action: 'create' }, phantomAgent, ctx).includes('会议：')
+  && tools.meetingSession({ action: 'record' }, phantomAgent, ctx).includes('已请求开始录音'))
+await call('/record', { sessionId: 'session-phantom' }, 'POST')
+
+// 麦克风同一时间只能给一场会议：另一场还在录时要说清楚是哪一场，而不是留下没人领的请求。
+const busyStart = await call('/start', { sessionId: 'session-busy', auto: true, lease: true }, 'POST')
+const busyMeeting = meetings.get(busyStart.value.meetingId)
+await call('/alive', { meetingId: busyMeeting.id }, 'POST')
+sessions.ensureMeetingForSession(ctx, { id: 'session-waiting', header: { createdAt: started } })
+const waitingAgent = { agent: { session: { id: 'session-waiting' } } }
+const leaseRefused = tools.meetingSession({ action: 'record' }, waitingAgent, ctx)
+check('另一场会议在录音时，开始请求被明确拒绝并指出是哪一场', leaseRefused.includes('另一场会议正在录音')
+  && leaseRefused.includes(busyMeeting.id) && sessions.meetingForSession('session-waiting').recordRequestedAt === undefined)
+await call('/stop', { meetingId: busyMeeting.id }, 'POST')
+const leaseAllowed = tools.meetingSession({ action: 'record' }, waitingAgent, ctx)
+check('那一场停止后，同一个开始请求即可通过', leaseAllowed.includes('已请求开始录音')
+  && typeof sessions.meetingForSession('session-waiting').recordRequestedAt === 'number')
+await call('/record', { sessionId: 'session-waiting' }, 'POST')
+
+// 页面刷新后的面板没有采集：它读取当前会议时，残留的录音按「已停止」回报并被收尾。
+const reloadStart = await call('/start', { sessionId: 'session-reload', auto: true, lease: true }, 'POST')
+const reloadMeeting = meetings.get(reloadStart.value.meetingId)
+await call('/chunk', { meetingId: reloadMeeting.id, pcm: Buffer.alloc(3200, 7).toString('base64') }, 'POST')
+reloadMeeting.captureSeenAt -= constants.CAPTURE_LEASE_MS + 1
+const reloadCurrent = await call('/current?sessionId=session-reload')
+check('页面刷新后 /current 把残留的录音按已停止回报', reloadCurrent.value.meeting.recording === false
+  && reloadMeeting.audioHandle === undefined)
+const closedChunk = await call('/chunk', { meetingId: reloadMeeting.id, pcm: Buffer.alloc(3200, 7).toString('base64') }, 'POST')
+check('已经结束的录音不再接收音频', closedChunk.status === 409)
+await new Promise((resolve) => setTimeout(resolve, 150))
+
+// 没有申请租约的旧面板（页面还没刷新）仍按句柄核算，不会被误收尾。
+const legacyStart = await call('/start', { sessionId: 'session-legacy', auto: true }, 'POST')
+const legacyMeeting = meetings.get(legacyStart.value.meetingId)
+check('没有申请租约的旧面板仍按句柄核算录音', legacyMeeting.captureLease === false
+  && sessions.captureIsLive(legacyMeeting, Date.now() + constants.CAPTURE_LEASE_MS * 10) === true
+  && sessions.recordingMeetingForSession('session-legacy') === legacyMeeting)
+await call('/stop', { meetingId: legacyMeeting.id }, 'POST')
+check('停止之后不再有开着的录音句柄', sessions.recordingMeetingForSession('session-legacy') === undefined
+  && sessions.staleCaptures().length === 0)
 
 // ---------------------------------------------------------------------------
 // 7g. M3：阈值可调、全量重判、跨会议声纹库（建议姓名需人确认）
@@ -909,6 +1024,18 @@ check('落盘保留要点、任务、笔记与订正', stored.points.length >= 1
 meetings.clear()
 await persistence.restoreMeetings(ctx)
 check('重启后恢复会议', meetings.has('m-brief') && meetings.get('m-brief').tasks.length >= 1)
+// 同一场对话可以先后有好几场会议（停止以后再「开始记录」就是新的一场）：重启后每一场
+// 都要回来。以前恢复时只要「会话已有会议」就跳过磁盘记录，第二场起在重启后全部消失。
+seed('m-second', { sessionId: 'session-multi', title: '第二场', startedAt: started + 1000 })
+seed('m-third', { sessionId: 'session-multi', title: '第三场', startedAt: started + 2000 })
+await persistence.flushMeetings(ctx)
+meetings.clear()
+// 启动窗口里会话先拿到了一份空的会议，然后磁盘记录才读回来：空的那份让位，且只让一次。
+sessions.ensureMeetingForSession(ctx, { id: 'session-multi', header: { createdAt: started } })
+await persistence.restoreMeetings(ctx)
+check('同一场对话的多场会议重启后全部恢复', meetings.has('m-second') && meetings.has('m-third'))
+check('空的活动会议让位给磁盘记录，对话里不剩下占位的那份',
+  [...meetings.values()].filter((meeting) => meeting.sessionId === 'session-multi').length === 2)
 
 await fs.rm(tmp, { recursive: true, force: true })
 

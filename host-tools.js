@@ -9,7 +9,7 @@
  * 制作人：杨道泉 邮箱：yangdaoquan@qq.com
  * Copyright (c) 博尔塔拉融媒体中心媒体传播与认知重点实验室
  */
-import { readFile, writeFile, mkdir, stat } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, stat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -70,9 +70,9 @@ import {
   WAV_HEADER_BYTES,
 } from './host-helpers.js'
 
-import { flushMeetings } from './host-persistence.js'
+import { flushMeetings, meetingIsEmpty, persisted } from './host-persistence.js'
 
-import { ensureMeetingForSession, meetingForSession } from './host-sessions.js'
+import { ensureMeetingForSession, meetingForSession, captureIsLive, staleCaptures, liveCaptures } from './host-sessions.js'
 
 import { relabelFromRecording, knownSpeakerLabels } from './host-speaker.js'
 import { centroidsOf } from './host-voices.js'
@@ -90,6 +90,29 @@ export {
   RISK_MARKERS,
   QUESTION_MARKERS,
   seenText,
+}
+
+/**
+ * The host context of the activated plugin. Tool executions and background work arrive
+ * without one, and a flush has nowhere to report a failed write without it.
+ */
+let meetingContext = null
+
+/**
+ * Remember the plugin's host context for the code paths that run without their own.
+ * @param ctx - Host context owned by this plugin's fiber.
+ */
+export function setMeetingContext(ctx) {
+  meetingContext = ctx ?? null
+}
+
+/**
+ * The context a piece of work should log and flush through.
+ * @param ctx - A caller's own context, when it has one.
+ * @returns that context, else the plugin's.
+ */
+function contextOf(ctx) {
+  return ctx ?? meetingContext
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1199,7 @@ export function relabelSpeakers(meeting) {
  * @returns the number of voices after the whole-meeting repass.
  */
 export async function finalizeRecording(ctx, meeting) {
+  const context = contextOf(ctx)
   if (meeting.controller !== undefined && !meeting.controller.signal.aborted) {
     meeting.controller.abort(new Error('meeting stopped'))
   }
@@ -1196,11 +1220,11 @@ export async function finalizeRecording(ctx, meeting) {
   const plan = relabelPlanOf((await readSettings()).speaker)
   let backfilled = 0
   try {
-    backfilled = await relabelFromRecording(ctx, meeting, plan)
+    backfilled = await relabelFromRecording(context, meeting, plan)
   } catch (error) {
-    ctx?.logger?.warn('dsh-meeting-room: speaker backfill failed: %s', error instanceof Error ? error.message : String(error))
+    context?.logger?.warn('dsh-meeting-room: speaker backfill failed: %s', error instanceof Error ? error.message : String(error))
   }
-  if (backfilled > 0) ctx?.logger?.info('dsh-meeting-room: backfilled %d unlabeled cue(s) at stop', backfilled)
+  if (backfilled > 0) context?.logger?.info('dsh-meeting-room: backfilled %d unlabeled cue(s) at stop', backfilled)
   // The recording is finished, so the cues can be re-clustered as a whole: the online
   // gallery cannot split or merge what it has already labelled.
   const voices = relabelSpeakers(meeting)
@@ -1211,8 +1235,78 @@ export async function finalizeRecording(ctx, meeting) {
   // The embeddings have done their job once the voices are settled, so a long meeting
   // does not keep every cue's vector in memory for the rest of the session.
   for (const segment of meeting.segments) delete segment.embedding
-  void flushMeetings(ctx)
+  void flushMeetings(context)
   return voices
+}
+
+/**
+ * End a recording whose browser capture is gone: the page reloaded or the panel closed
+ * while the meeting was recording, or the microphone never opened after `/start`.
+ *
+ * This is the piece that used to be missing. The host learnt "recording" from the open
+ * WAV writer, and only the panel's Stop button closed it — so a capture that disappeared
+ * left the meeting reading 录音：进行中 forever, and every later start in that conversation
+ * was answered with 录音已经在进行中. The writer closes here instead. The heavy part of a
+ * real stop (the whole-meeting speaker pass) runs in the background so a tool call never
+ * waits for it; a capture that never received audio leaves no empty record behind.
+ * @param ctx - Host context, used to flush the finalized record.
+ * @param meeting - Meeting whose capture is gone.
+ * @returns whether a writer was open and has been closed.
+ */
+export function detachCapture(ctx, meeting) {
+  if (meeting === undefined || meeting === null || meeting.audioHandle === undefined) return false
+  const handle = meeting.audioHandle
+  // From this line on the meeting is not recording, whatever the close below does.
+  meeting.audioHandle = undefined
+  if (meeting.controller !== undefined && !meeting.controller.signal.aborted) {
+    meeting.controller.abort(new Error('meeting detached'))
+  }
+  const context = contextOf(ctx)
+  const audioPath = typeof meeting.audioPath === 'string' ? meeting.audioPath : ''
+  const bytes = meeting.audioBytes ?? 0
+  // A capture that failed before its first cue holds nothing worth a record: the meeting
+  // goes back to what it was (a notes-only meeting, or no meeting at all) and the empty
+  // file is removed. Decided here, synchronously, so no caller goes on using a meeting
+  // that is about to disappear.
+  const silent = bytes === 0 && meeting.segments.length === 0
+  if (silent) {
+    delete meeting.audioName
+    delete meeting.audioPath
+    delete meeting.audioBytes
+    if (meetingIsEmpty(meeting) && !persisted.has(meeting.id)) meetings.delete(meeting.id)
+  }
+  const closing = (async () => {
+    if (!silent) {
+      try {
+        await handle.write(wavHeader(bytes, SAMPLE_RATE), 0, WAV_HEADER_BYTES, 0)
+      } catch {
+        // The header is rewritten at the next stop should this one be continued.
+      }
+    }
+    await handle.close().catch(() => undefined)
+    if (silent) {
+      if (audioPath !== '') await rm(audioPath, { force: true }).catch(() => undefined)
+      return
+    }
+    await finalizeRecording(context, meeting)
+  })()
+  void closing.catch((error) => {
+    context?.logger?.warn('dsh-meeting-room: could not close a detached recording: %s', error instanceof Error ? error.message : String(error))
+  })
+  return true
+}
+
+/**
+ * Close every writer whose capture has stopped reporting in.
+ * @param ctx - Host context, used to flush the finalized records.
+ * @returns how many recordings were closed.
+ */
+export function settleStaleCaptures(ctx) {
+  let settled = 0
+  for (const meeting of staleCaptures()) {
+    if (detachCapture(ctx, meeting)) settled += 1
+  }
+  return settled
 }
 
 /** A spoken sentence ends here; a cue that does not end this way is still going on. */
@@ -1896,9 +1990,10 @@ export async function readTranscript(args, exec) {
  * whether the recording has stopped (so the loop can finish and delete itself).
  * @param args - Model arguments, validated here because a raw definition is not.
  * @param exec - Tool run context carrying the calling session.
+ * @param ctx - Host context, for closing a recording whose capture is gone.
  * @returns a short readable state, or an actionable refusal.
  */
-export function meetingSession(args, exec) {
+export function meetingSession(args, exec, ctx) {
   const request = args !== null && typeof args === 'object' ? args : {}
   const sessionId = exec?.agent?.session?.id
   const meetingId = typeof request.meetingId === 'string' ? request.meetingId : ''
@@ -1913,6 +2008,13 @@ export function meetingSession(args, exec) {
   if (meeting === undefined) {
     return '这个会话还没有会议记录。请先在右侧会议面板点「开始记录」创建会议，再调用 meeting_session。'
   }
+  // A recording is real only while a browser capture is attached to it. A writer left open
+  // by a capture that disappeared (the page reloaded, the panel closed, the microphone never
+  // opened) is closed right here, before anything about this meeting is decided: this is
+  // what lets the NEXT meeting in the same conversation start. Without it the meeting read
+  // 录音：进行中 forever and every later `record` was refused.
+  const detached = meeting.audioHandle !== undefined && !captureIsLive(meeting)
+  settleStaleCaptures(ctx)
   if (action === 'create') {
     if (typeof request.title === 'string' && request.title.trim() !== '') {
       meeting.title = request.title.trim().slice(0, 120)
@@ -1927,19 +2029,27 @@ export function meetingSession(args, exec) {
       meeting.summary = request.summary.trim().slice(0, 400)
     }
   } else if (action === 'record') {
-    if (meeting.audioHandle !== undefined) {
+    if (captureIsLive(meeting)) {
       return '录音已经在进行中，无需重复开始。可以直接开始每 5 分钟的整理。'
     }
-    // A request, not a capture: the panel opens itself (the header button's take-over — rail
-    // in, column open at its widest) and calls its own start().
+    // The microphone belongs to the browser page and serves one meeting at a time. A
+    // meeting that is still recording elsewhere holds it: say which one, so nobody waits
+    // for a panel that is deliberately not starting a second capture behind its back.
+    const other = liveCaptures().find((candidate) => candidate.id !== meeting.id)
+    if (other !== undefined) {
+      const name = typeof other.title === 'string' && other.title !== '' ? other.title : other.id
+      return `现在有另一场会议正在录音（${name}）：麦克风同一时间只能给一场会议。`
+        + '请先在那场会议的面板点「停止」，再开始新的会议；不要重复请求开始录音。'
+    }
     meeting.recordRequestedAt = Date.now()
-    return '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
+    return (detached ? '上一场的录音连接已经断开，已自动收尾并保存。' : '')
+      + '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
       + '随后在几秒内开始录音（浏览器第一次会询问麦克风权限）。'
       + '若十几秒后仍未开始，请在面板点「开始记录」。'
   } else if (action !== 'status') {
     return `未知的 action：${action}。可用 create、record 或 status。`
   }
-  const recording = meeting.audioHandle !== undefined
+  const recording = captureIsLive(meeting)
   const last = meeting.segments.length === 0 ? undefined : meeting.segments[meeting.segments.length - 1]
   const lines = [
     `会议：${meeting.id}`,
@@ -1949,13 +2059,19 @@ export function meetingSession(args, exec) {
     `实录：${meeting.segments.length} 段${last === undefined ? '' : `（最后一段 ${clockOf(last.end)}）`}`,
     `要点：${meeting.points.length} 条　工作安排：${meeting.tasks.length} 项`,
   ]
+  if (detached) lines.push('上一场的录音连接曾经断开，已自动收尾并保存。')
   if (action === 'create') {
     lines.push('', recording
       ? '会议名称与类型已保存。录音已在面板中进行，按计划开始每 5 分钟的整理即可。'
       : '会议名称与类型已保存。可以调用 action=record 请求面板自动开始录音；'
         + '若不成功，再请在会议面板点「开始记录」。')
   } else if (!recording) {
-    lines.push('', '录音已停止：可以读全文收尾，并删除「会议要点整理」提醒。')
+    // Both readings of a stopped meeting are named, because this one answer serves the
+    // five-minute loop (the meeting ended: finish it) and a fresh start (the person asked
+    // for a new meeting in this conversation: begin one). The old line only said "收尾",
+    // which pulled an agent that had just been asked to start towards wrapping up instead.
+    lines.push('', '录音已停止：若正在按 meeting-scribe 整理这一场，读全文收尾并删除「会议要点整理」提醒；'
+      + '若用户要开始新的一场会议，调用 action:"record"。')
   }
   return lines.join('\n')
 }

@@ -186,6 +186,36 @@ export async function ensureSpeakerModel(ctx) {
 }
 
 /**
+ * Resolve the `sherpa-onnx-node` entry for the speaker worker.
+ *
+ * The package declares it as a peer dependency, so a bare specifier normally routes to the
+ * copy in the dsh installation. A checkout linked into the profile (local directory
+ * installation) sits outside the profile's `node_modules`, where that lookup fails: fall
+ * back to the profile directory, which holds the installed copy.
+ * @param ctx - Host context, for the launcher-provided profile directory.
+ * @returns the absolute module path to hand the worker.
+ * @throws when neither location holds the module.
+ */
+function speakerModuleEntry(ctx) {
+  let first = ''
+  try {
+    return createRequire(import.meta.url).resolve('sherpa-onnx-node')
+  } catch (error) {
+    first = error instanceof Error ? error.message : String(error)
+  }
+  // Optional service: present only in a profile launched by dsh, so read it with ctx.get.
+  const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : undefined
+  if (typeof profileDir === 'string' && profileDir !== '') {
+    try {
+      return createRequire(join(profileDir, 'package.json')).resolve('sherpa-onnx-node')
+    } catch {
+      // Reported below with the first failure, which names the usual cause.
+    }
+  }
+  throw new Error(`sherpa-onnx-node is not installed for this profile (${first})`)
+}
+
+/**
  * Start the speaker worker when it is not running.
  * @param ctx - Host context.
  * @returns the running worker.
@@ -193,9 +223,7 @@ export async function ensureSpeakerModel(ctx) {
 export function ensureSpeakerWorker(ctx) {
   if (speakerWorker !== null) return speakerWorker
   if (speakerState.modulePath === '') {
-    // The runtime hands us the installation's copy only because this package declares
-    // `sherpa-onnx-node` as a peer dependency; a bare specifier resolves no other way.
-    speakerState.modulePath = createRequire(import.meta.url).resolve('sherpa-onnx-node')
+    speakerState.modulePath = speakerModuleEntry(ctx)
   }
   const child = spawn(process.execPath, [
     join(PACKAGE_DIR, 'speaker-worker.js'),
@@ -302,6 +330,29 @@ export async function prepareSpeakers(ctx) {
   } catch (error) {
     speakerState.phase = 'failed'
     speakerState.message = error instanceof Error ? error.message : String(error)
+  }
+}
+
+/**
+ * Forget every voice the online gallery knows, so a new meeting starts its speakers from S1.
+ *
+ * The worker keeps one gallery for its whole lifetime. That is right within a meeting and
+ * wrong between meetings: the previous meeting's voices stayed enrolled, so a new speaker
+ * within the threshold of an old voice took the old label, the speaker counter went on
+ * counting (S4, S5…), and the first short cue inherited the last speaker of the meeting
+ * before. Each new meeting now begins with an empty gallery. A continued recording
+ * (`/resume`) keeps its gallery: it is the same meeting.
+ * @returns whether the reset reached a ready worker.
+ */
+export function resetSpeakerGallery() {
+  const worker = speakerWorker
+  if (worker === null || !worker.ready) return false
+  try {
+    worker.child.stdin.write(`${JSON.stringify({ id: String(worker.nextId), reset: true })}\n`)
+    return true
+  } catch {
+    // A worker that cannot be written to is replaced by the next cue's revive path.
+    return false
   }
 }
 

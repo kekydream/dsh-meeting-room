@@ -38,6 +38,8 @@ import {
   saveDocument,
   writeNote,
   finalizeRecording,
+  settleStaleCaptures,
+  setMeetingContext,
   readSettings,
   meetingSession,
 } from './host-tools.js'
@@ -100,6 +102,9 @@ const warn = (ctx, message, error) => {
  */
 export function apply(ctx) {
   bootLog('apply-enter')
+  // Tool executions and background work run without a context of their own; this is the
+  // one they log and flush through.
+  setMeetingContext(ctx)
   const handler = createHandler(ctx)
 
   // ── Routes (registered before everything else) ──────────────────────────
@@ -163,7 +168,7 @@ export function apply(ctx) {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
     },
-    execute: meetingSession,
+    execute: (args, exec) => meetingSession(args, exec, ctx),
   }, 'meeting-room: meeting_session tool')
 
   // The scribe skill is registered into the catalog the agent already reads. Optional
@@ -396,6 +401,9 @@ export function apply(ctx) {
     ctx.on('session/disposed', (session) => {
       const sessionId = typeof session?.id === 'string' ? session.id : ''
       try {
+        // A writer whose capture is gone (the page reloaded mid-meeting) is closed first, so
+        // it is finalized like any other recording instead of being left open.
+        settleStaleCaptures(ctx)
         const recording = recordingMeetingForSession(sessionId)
         if (recording !== undefined) {
           void finalizeRecording(ctx, recording).catch((error) => {
@@ -439,6 +447,15 @@ export function apply(ctx) {
 
   // ── Periodic flush ─────────────────────────────────────────────────────
   const flushTimer = setInterval(() => {
+    // A recording whose panel stopped reporting in (the page reloaded, the panel closed,
+    // the microphone never opened) is closed on its behalf. This sweep is the backstop for
+    // a conversation nobody is looking at; the routes the panel polls do the same sooner.
+    try {
+      const settled = settleStaleCaptures(ctx)
+      if (settled > 0) ctx.logger?.info('dsh-meeting-room: closed %d recording(s) whose capture had gone', settled)
+    } catch (error) {
+      warn(ctx, 'dsh-meeting-room: stale capture sweep failed: %s', error)
+    }
     // A rejected flush must never become an unhandled rejection: Node would terminate the
     // host and every meeting after the bad record would stop being written.
     void flushMeetings(ctx).catch((error) => {

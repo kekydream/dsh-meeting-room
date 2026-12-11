@@ -10,7 +10,7 @@
  *   - 会话销毁时回收：空且从未落盘的会议随会话一起消失；有内容的会议已经是历史
  *     记录，继续保留并可由「会议管理」打开。
  */
-import { meetings, newMeetingId } from './host-constants.js'
+import { CAPTURE_LEASE_MS, meetings, newMeetingId } from './host-constants.js'
 import { meetingIsEmpty, persisted } from './host-persistence.js'
 import { findMeeting } from './host-helpers.js'
 
@@ -120,10 +120,50 @@ export function reapMeetingForSession(sessionId) {
 }
 
 /**
+ * Whether a meeting is recording right now.
+ *
+ * An open WAV writer is necessary but no longer enough. Only the browser panel can close
+ * the writer, so when its capture disappeared — the page reloaded or the panel closed
+ * mid-meeting, or the microphone never opened after `/start` — the writer stayed open and
+ * the meeting answered 录音：进行中 forever, which refused every later start in that
+ * conversation. A panel that asked for the lease (`/start` with `lease: true`) reports in
+ * while it captures (`POST /alive`); a writer with no report for CAPTURE_LEASE_MS belongs
+ * to a capture that is gone. A panel that never asked for the lease (an older client half
+ * still on the page) is trusted exactly as before.
+ * @param meeting - Meeting record; may be undefined.
+ * @param now - Current time, for tests.
+ * @returns true while a capture is attached to the meeting.
+ */
+export function captureIsLive(meeting, now = Date.now()) {
+  if (meeting === undefined || meeting === null || meeting.audioHandle === undefined) return false
+  if (meeting.captureLease !== true) return true
+  return typeof meeting.captureSeenAt === 'number' && now - meeting.captureSeenAt <= CAPTURE_LEASE_MS
+}
+
+/**
+ * Open writers whose capture stopped reporting in: the ones to close on behalf of a panel
+ * that can no longer do it.
+ * @param now - Current time, for tests.
+ * @returns the meetings whose recording is over without a stop.
+ */
+export function staleCaptures(now = Date.now()) {
+  return [...meetings.values()].filter((meeting) => meeting.audioHandle !== undefined && !captureIsLive(meeting, now))
+}
+
+/**
+ * Every meeting that is recording right now, wherever in the harness its conversation is.
+ * @returns the live recordings.
+ */
+export function liveCaptures() {
+  return [...meetings.values()].filter((meeting) => captureIsLive(meeting))
+}
+
+/**
  * The live meeting currently recording on behalf of a session, when one exists.
- * A recording is in progress while its WAV writer handle is open; the stop path
- * (finalizeRecording) closes it. The session↔meeting invariant keeps this a
- * single candidate.
+ * A recording is in progress while its capture is attached to its open WAV writer; the
+ * session↔meeting invariant keeps this a single candidate. A writer left behind by a
+ * capture that is gone does not count: the session may then be archived or disposed
+ * without a phantom "recording" holding it, and the stale sweep closes the writer.
  * @param sessionId - owning session id.
  * @returns the recording meeting, or undefined when the session is not recording.
  */
@@ -131,7 +171,7 @@ export function recordingMeetingForSession(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return undefined
   for (const meeting of meetings.values()) {
     if (meeting.sessionId !== sessionId) continue
-    if (meeting.audioHandle !== undefined) return meeting
+    if (captureIsLive(meeting)) return meeting
   }
   return undefined
 }
