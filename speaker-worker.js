@@ -150,6 +150,18 @@ function label(pcmBase64, contextBase64 = '') {
   return { speaker: name, embedding: encoded }
 }
 
+/**
+ * Forget every voice enrolled so far. One gallery serves the whole lifetime of the worker,
+ * and the Host lends that worker to meeting after meeting: without this the next meeting
+ * matched its first speaker against the previous meeting's voices and went on numbering
+ * from its last speaker.
+ */
+function reset() {
+  for (const name of gallery.getAllSpeakerNames()) gallery.remove(name)
+  speakers = 0
+  lastSpeaker = ''
+}
+
 process.stdout.write(`${JSON.stringify({ ready: true, dim: extractor.dim })}\n`)
 
 const lines = createInterface({ input: process.stdin })
@@ -164,6 +176,12 @@ lines.on('line', (line) => {
     return
   }
   try {
+    // `{ reset: true }` empties the gallery for a new meeting; the reply carries no speaker.
+    if (request.reset === true) {
+      reset()
+      process.stdout.write(`${JSON.stringify({ id: request.id, reset: true })}\n`)
+      return
+    }
     const result = label(
       typeof request.pcmBase64 === 'string' ? request.pcmBase64 : '',
       typeof request.contextBase64 === 'string' ? request.contextBase64 : '',

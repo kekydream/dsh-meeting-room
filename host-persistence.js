@@ -31,8 +31,9 @@ export function recordOf(meeting) {
   // stop-time backfill vehicle for cues the first-pass labeling missed. Voice centroids are
   // derived from those embeddings and are deliberately NOT persisted either: the voice library
   // (host-voices.js) is the only place a voice profile is kept, and it is written only when a
-  // person names a speaker.
-  const { audioHandle, controller, voiceCentroids, recentPcm, recordRequestedAt, ...rest } = meeting
+  // person names a speaker. The capture lease (the heartbeat stamp and whether the panel
+  // asked for one) describes a live browser capture, which never survives a restart.
+  const { audioHandle, controller, voiceCentroids, recentPcm, recordRequestedAt, captureSeenAt, captureLease, ...rest } = meeting
   // Defensive on purpose: one malformed record (an import, a hand-edited file) must not
   // throw here, because this runs inside the 5-second flush loop and would take every
   // later meeting's write down with it.
@@ -113,7 +114,7 @@ async function flushOnce(ctx) {
       // unwritten, which is silent data loss. Report it and keep going.
       const message = error instanceof Error ? error.message : String(error)
       failed.push({ id: meeting.id, error: message })
-      ctx.logger.warn('meeting-room: could not serialize %s: %s', meeting.id, message)
+      ctx?.logger?.warn('meeting-room: could not serialize %s: %s', meeting.id, message)
       continue
     }
     if (persisted.get(meeting.id) === text) continue
@@ -128,7 +129,7 @@ async function flushOnce(ctx) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       failed.push({ id: meeting.id, error: message })
-      ctx.logger.warn('meeting-room: could not persist %s: %s', meeting.id, message)
+      ctx?.logger?.warn('meeting-room: could not persist %s: %s', meeting.id, message)
     }
   }
   return { written, failed }
@@ -155,23 +156,23 @@ export async function restoreMeetings(ctx) {
       const raw = await readFile(join(directory, name), 'utf8')
       const record = JSON.parse(raw)
       if (typeof record.id !== 'string' || record.id === '') continue
-      // One session owns at most one meeting. A live meeting for the same session can
-      // already exist when `session/created` or the boot sweep ran before this file was
-      // read back. The disk record is the authoritative history: an empty, never-
-      // persisted live meeting loses to it; a live meeting that already carries content
-      // (the session continued working in the startup window) wins instead.
+      // A conversation can hold several meetings: each 开始记录 after a stopped one opens a
+      // new record beside it (the panel offers 继续记录 and 新建会议 side by side). So a
+      // stored record is never skipped because the session already has a meeting. The one
+      // thing that still yields is the eager EMPTY meeting `session/created` or the boot
+      // sweep makes before this file is read back: it is a placeholder with no content, and
+      // the disk record is the authoritative history. Anything else — a meeting the session
+      // worked in during the startup window, or an earlier record restored just before —
+      // is a different meeting and stays beside this one. (Skipping here used to hide every
+      // meeting after the first of a conversation once the harness restarted.)
       const sessionId = typeof record.sessionId === 'string' && record.sessionId !== '' ? record.sessionId : ''
       const live = sessionId === '' ? undefined : [...meetings.values()].find(
-        (meeting) => meeting.id !== record.id && meeting.sessionId === sessionId,
+        (meeting) => meeting.id !== record.id && meeting.sessionId === sessionId
+          && meetingIsEmpty(meeting) && !persisted.has(meeting.id),
       )
       if (live !== undefined) {
-        if (meetingIsEmpty(live) && !persisted.has(live.id)) {
-          meetings.delete(live.id)
-          ctx.logger.info('dsh-meeting-room: adopting %s: empty live meeting %s of session %s yields to the stored record', record.id, live.id, sessionId)
-        } else {
-          ctx.logger.warn('dsh-meeting-room: skipping %s: session %s already has live meeting %s with content', record.id, sessionId, live.id)
-          continue
-        }
+        meetings.delete(live.id)
+        ctx.logger.info('dsh-meeting-room: adopting %s: empty live meeting %s of session %s yields to the stored record', record.id, live.id, sessionId)
       }
       // A restored record is history: it gets no writer handle, and its controller only
       // guards future work. Array fields are normalised because a damaged or older file
@@ -206,7 +207,7 @@ export async function restoreMeetings(ctx) {
       persisted.set(record.id, raw)
       restored += 1
     } catch (error) {
-      ctx.logger.warn('meeting-room: could not restore %s: %s', name, error instanceof Error ? error.message : String(error))
+      ctx?.logger?.warn('meeting-room: could not restore %s: %s', name, error instanceof Error ? error.message : String(error))
     }
   }
   return restored

@@ -86,6 +86,20 @@ export function relabelPlanOf(speakerSettings) {
 export const SPEAKER_BACKFILL_CAP = 60
 
 /**
+ * How long the host still treats a recording as live after the panel's last heartbeat.
+ *
+ * "Is this meeting recording?" used to be "is its WAV writer open", and only the browser
+ * could close the writer. A page that reloaded, a panel that closed, or a microphone that
+ * never opened left the writer open forever, so the meeting read as recording and every
+ * later start in that conversation was refused. A panel that asked for the lease
+ * (`/start` with `lease: true`) reports in every few seconds while it captures; a writer
+ * with no report for this long belongs to a capture that is gone and is closed.
+ * Long enough that a busy event loop cannot cut off a live recording, short enough that
+ * the next start in the same conversation is not blocked.
+ */
+export const CAPTURE_LEASE_MS = 15_000
+
+/**
  * How often one process may bring the speaker worker back after an unexpected exit.
  * A crashed worker must not end labeling for the rest of a meeting, but a worker that
  * keeps dying (a broken model, a missing runtime) must not become a respawn loop.

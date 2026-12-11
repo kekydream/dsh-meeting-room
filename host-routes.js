@@ -52,8 +52,8 @@ import {
   pythonExecutable,
 } from './host-helpers.js'
 
-import { speakerState, prepareSpeakers, labelCue, relabelFromRecording, noteSpeakerLabel, retireSpeakerWorker } from './host-speaker.js'
-import { meetingForSession } from './host-sessions.js'
+import { speakerState, prepareSpeakers, labelCue, relabelFromRecording, noteSpeakerLabel, retireSpeakerWorker, resetSpeakerGallery } from './host-speaker.js'
+import { meetingForSession, captureIsLive, staleCaptures } from './host-sessions.js'
 import { handwritingState, recognizeHandwriting, prepareHandwriting } from './host-handwriting.js'
 import { flushMeetings, meetingIsEmpty } from './host-persistence.js'
 import { packageMeeting, importPackage } from './host-package.js'
@@ -116,6 +116,8 @@ import {
   extractAnalysis,
   correctText,
   finalizeRecording,
+  detachCapture,
+  settleStaleCaptures,
   minutesText,
   transcriptText,
   readSettings,
@@ -220,11 +222,18 @@ export function createHandler(ctx) {
         // the file stays playable both during and after the recording.
         const audioHandle = await open(audioPath, 'w')
         await audioHandle.write(wavHeader(0, SAMPLE_RATE))
+        // The panel that asked for a lease reports in while it captures (POST /alive). Its
+        // stamp starts here, so the microphone permission prompt cannot be mistaken for a
+        // capture that already went away.
+        const lease = body.lease === true
         // A meeting created by `/ensure` to hold notes has no audio yet; the recording joins
         // it instead of orphaning those notes in a second record for the same session.
         const pending = sessionId === '' ? undefined : [...meetings.values()].find(
           (meeting) => meeting.sessionId === sessionId && meeting.audioName === undefined,
         )
+        // Every meeting starts its speakers from S1: the previous meeting's voices must not
+        // be matched against the people in this room.
+        resetSpeakerGallery()
         if (pending !== undefined) {
           pending.startedAt = startedAt
           // The period is derived from the start time, so moving the start must move the
@@ -237,6 +246,8 @@ export function createHandler(ctx) {
           pending.audioPath = audioPath
           pending.audioHandle = audioHandle
           pending.audioBytes = 0
+          pending.captureLease = lease
+          pending.captureSeenAt = lease ? Date.now() : undefined
           await nudgeScribe(ctx, sessionId, pending, body.auto === true)
           sendJson(res, 200, { meetingId: pending.id, sampleRate: SAMPLE_RATE, startedAt, audioName })
           return
@@ -262,10 +273,52 @@ export function createHandler(ctx) {
           audioPath,
           audioHandle,
           audioBytes: 0,
+          captureLease: lease,
+          captureSeenAt: lease ? Date.now() : undefined,
         }
         meetings.set(id, created)
         await nudgeScribe(ctx, created.sessionId, created, body.auto === true)
         sendJson(res, 200, { meetingId: id, sampleRate: SAMPLE_RATE, startedAt, audioName })
+        return
+      }
+
+      // The panel reports in while its capture is alive (POST /alive). The host treats a
+      // leased writer as recording only within CAPTURE_LEASE_MS of this stamp, which is
+      // how a capture that disappeared stops blocking the conversation's next meeting.
+      if (method === 'POST' && route === '/alive') {
+        const body = JSON.parse((await readBody(req)).toString('utf8'))
+        const meeting = meetings.get(typeof body.meetingId === 'string' ? body.meetingId : '')
+        if (meeting === undefined) {
+          sendJson(res, 404, { error: 'unknown meeting' })
+          return
+        }
+        if (meeting.audioHandle === undefined) {
+          // The recording was already closed on this side (detached or stopped): the panel
+          // learns it instead of capturing into a file nobody writes.
+          sendJson(res, 409, { error: 'recording closed', recording: false })
+          return
+        }
+        meeting.captureSeenAt = Date.now()
+        sendJson(res, 200, { ok: true, recording: true })
+        return
+      }
+
+      // Release a recording's capture on behalf of the page that held it and can no longer
+      // stop it properly: the panel calls this when the microphone (or the audio context)
+      // fails AFTER /start already opened the meeting, and on pagehide when the page goes
+      // away mid-meeting. Without it the open writer kept the meeting reading 录音：进行中,
+      // and the next 开始记录 in the same conversation was refused as "already recording".
+      // A meeting that already holds audio is finished like a stop; one that never did
+      // leaves no record behind.
+      if (method === 'POST' && route === '/release') {
+        const body = JSON.parse((await readBody(req)).toString('utf8'))
+        const meeting = meetings.get(typeof body.meetingId === 'string' ? body.meetingId : '')
+        if (meeting === undefined) {
+          sendJson(res, 404, { error: 'unknown meeting' })
+          return
+        }
+        const released = detachCapture(ctx, meeting)
+        sendJson(res, 200, { released })
         return
       }
 
@@ -285,14 +338,17 @@ export function createHandler(ctx) {
           sendJson(res, 409, { error: '这个会议还没有录音，直接点「开始记录」即可' })
           return
         }
-        // Already capturing: the panel is out of date, not asking for a second capture.
-        if (meeting.audioHandle !== undefined) {
+        const lease = body.lease === true
+        // Already capturing: the panel is out of date, not asking for a second capture. A
+        // writer whose capture is gone is closed first, so a continued recording can reopen.
+        if (captureIsLive(meeting)) {
           sendJson(res, 200, {
             meetingId: meeting.id, sampleRate: SAMPLE_RATE, startedAt: meeting.startedAt,
             audioName: meeting.audioName, seconds: meeting.seconds, resumed: false,
           })
           return
         }
+        detachCapture(ctx, meeting)
         const handle = await open(meeting.audioPath, 'r+')
         // The finalized file ends at its last cue. Anything past that is a half-written cue from
         // a crash and must go, or the resumed audio would start after a silent gap. The header
@@ -308,6 +364,9 @@ export function createHandler(ctx) {
         meeting.audioHandle = handle
         // The controller was aborted by the stop; recognition is bound to its signal.
         meeting.controller = new AbortController()
+        // A continued recording reports in like a new one; its gallery is kept (same meeting).
+        meeting.captureLease = lease
+        meeting.captureSeenAt = lease ? Date.now() : undefined
         // The agent's five-minute loop stopped with the recording, so a resume asks it to take
         // the meeting up again — the same prompt a manual Start sends.
         await nudgeScribe(ctx, meeting.sessionId, meeting, body.auto === true)
@@ -375,6 +434,13 @@ export function createHandler(ctx) {
         }
         if (typeof body.pcm !== 'string' || body.pcm === '') {
           sendJson(res, 400, { error: 'missing pcm' })
+          return
+        }
+        if (meeting.audioHandle === undefined) {
+          // The recording is closed on this side — stopped, or detached because its capture
+          // stopped reporting in — so there is nothing to write audio into. Saying so lets
+          // the panel stop a capture that would otherwise record into no file.
+          sendJson(res, 409, { error: 'recording closed', recording: false })
           return
         }
         const pcm = Buffer.from(body.pcm, 'base64')
@@ -657,11 +723,14 @@ export function createHandler(ctx) {
       // and opens the column itself — the same take-over the header button performs — after
       // which the mounted panel consumes the request through `/record` as usual.
       if (method === 'GET' && route === '/pending') {
+        // Polled every two seconds by the plugin layer, so this is also where a writer whose
+        // capture disappeared is noticed soonest (the periodic sweep is the backstop).
+        settleStaleCaptures(ctx)
         let newest
         for (const meeting of meetings.values()) {
           if (typeof meeting.recordRequestedAt !== 'number') continue
           // A meeting already capturing has nothing left to hand over: someone acted on it.
-          if (meeting.audioHandle !== undefined) continue
+          if (captureIsLive(meeting)) continue
           if (newest === undefined || meeting.recordRequestedAt > newest.recordRequestedAt) newest = meeting
         }
         sendJson(res, 200, newest === undefined
@@ -679,10 +748,19 @@ export function createHandler(ctx) {
           sendJson(res, 404, { error: 'unknown meeting' })
           return
         }
+        // A writer without a capture is closed before the panel is told whether the meeting
+        // records: the panel then sees "stopped" and acts on the request instead of waiting
+        // for a recording that is not happening.
+        const live = captureIsLive(meeting)
+        if (!live) detachCapture(ctx, meeting)
+        if (!meetings.has(meeting.id)) {
+          sendJson(res, 404, { error: 'unknown meeting' })
+          return
+        }
         sendJson(res, 200, {
           meetingId: meeting.id,
           request: typeof meeting.recordRequestedAt === 'number' ? meeting.recordRequestedAt : 0,
-          recording: meeting.audioHandle !== undefined,
+          recording: live,
         })
         return
       }
@@ -1310,11 +1388,23 @@ export function createHandler(ctx) {
           sendJson(res, 200, { meeting: null })
           return
         }
+        // Whether the meeting is really recording travels with it: a reloaded panel has no
+        // capture of its own, and this is how it (and the stale sweep) learns that the host's
+        // open writer belongs to nobody. The panel also reads it to tell a live recording of
+        // this conversation from one that merely looks open.
+        const recording = captureIsLive(meeting)
+        if (!recording) detachCapture(ctx, meeting)
+        // A capture that never recorded leaves no meeting behind for the panel to adopt.
+        if (!meetings.has(meeting.id)) {
+          sendJson(res, 200, { meeting: null })
+          return
+        }
         sendJson(res, 200, {
           meeting: {
             meetingId: meeting.id,
             startedAt: meeting.startedAt,
             seconds: meeting.seconds,
+            recording,
             segments: publicSegments(meeting),
             audioName: meeting.audioName,
             points: meeting.points,
