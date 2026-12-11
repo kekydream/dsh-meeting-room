@@ -5,7 +5,8 @@
 
 ## 0.1.0-preview.8
 
-> 未发布：改动在工作目录里，尚未提交、打标签或发布到 npm。
+> 已发布：npm `dsh-meeting-room@0.1.0-preview.8`（2026-12-11，`latest` 与 `preview` 两个 tag 均指向它），
+> 标签 `v0.1.0-preview.8` 打在 `release/preview.8` 的发布提交上（`master` 的合并走 PR）。详见 `PUBLISHING.md` 的「已发布状态」。
 
 **一场会议停止以后，再用 skill 开始新的一场，必须真的开得起来。**
 （用户反馈：「一次会议停止以后，再用 skill 启动新的会议，始终没有新的录音出现」，

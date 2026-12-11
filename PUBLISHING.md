@@ -1,7 +1,7 @@
 # 发布清单（npm 与社区目录）
 
 本文件是**发布前照着做**的清单：先把包装到 npm，再把条目提交到社区插件目录。
-当前包版本见 `package.json`（`0.1.0-preview.8`，**尚未发布**；上一个已发布的是 `0.1.0-preview.7`）。
+当前包版本见 `package.json`（`0.1.0-preview.8`，**已发布**）。
 
 ## 一、发布到 npm
 
@@ -31,13 +31,33 @@ npm publish --tag preview
 
 发布后：
 
-- `npm view dsh-meeting-room dist-tags` 应显示 `preview: 0.1.0-preview.7`；
+- `npm view dsh-meeting-room dist-tags` 应显示 `preview: 0.1.0-preview.8`；
 - 国内镜像（npmmirror）会自动同步，用户安装会自动走镜像；
 - 想升级正式版：`npm dist-tag add dsh-meeting-room@<version> latest`。
 
 > 本机默认 registry 是 npmmirror（只读镜像，发不上去）。发布必须显式指定：
 > `npm publish --registry=https://registry.npmjs.org --tag preview`，
 > 否则会报权限/404 之类的误导性错误。
+
+> **2FA（0.1.0-preview.8 起实测）**：npm 对**发布**强制二次验证。只用 `npm login` 得到的会话
+> token 发布会 **403**，即使 `npm whoami` 正常：
+> `Two-factor authentication or granular access token with bypass 2fa enabled is required to publish packages.`
+> 解决办法二选一：① 网页后台建 **Granular Access Token** 并勾选 **Bypass 2FA**，写进
+> `//registry.npmjs.org/:_authToken`；② 发布时带 `--otp=<验证器 6 位码>`。
+> 注意与 npm 账号登录（web / 安全密钥 / 验证器）无关，登录成功不等于可以发布。
+
+### 已发布状态（2026-12-11 实测：0.1.0-preview.8）
+
+| 项 | 结果 |
+| --- | --- |
+| 包 | `dsh-meeting-room@0.1.0-preview.8`（维护者 `kekydream`），`npm publish dist/<tarball> --registry=https://registry.npmjs.org --tag preview` 成功 |
+| dist-tags | `preview` 与 `latest` **都**指向 `0.1.0-preview.8`（`dist-tag add … latest` 同步升级） |
+| 包体积 | 38 个文件 / 336.0 kB 打包 / 1.1 MB 解包；`shasum 2a06a576cda67469e2fde079d84fa18d03d71523` |
+| 暂存延迟 | 命令 0 退出并打印 `+ dsh-meeting-room@0.1.0-preview.8`，版本 URL 约 **120 秒**后可访问；`dist-tag add latest` 约 10 秒生效 |
+| npmmirror | 已自动同步（`registry.npmmirror.com/dsh-meeting-room/latest` = 0.1.0-preview.8），未手工触发 |
+| 安装副本 | 临时目录 `npm install dsh-meeting-room@0.1.0-preview.8` 通过：**14 个 `host-*.js` + `client.js` + `index.js` + 两个 locale + `cordis.patch.yml` + 2 个 `tools/*.mjs`** 齐全 |
+| 2FA | 会话 token 发布 403；改建带 **Bypass 2FA** 的 granular token 后一次成功（详见上面「2FA」提示） |
+| 标签 | `v0.1.0-preview.8` 打在 `release/preview.8` 的发布提交上；`master` 为保护分支，合并走 PR |
 
 ### 已发布状态（2026-10-23 实测：0.1.0-preview.7）
 
