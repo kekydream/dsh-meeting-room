@@ -155,14 +155,21 @@ define('fetch', bridgeFetch)
 const React = scratchRequire('react')
 const { createRoot } = await import(pathToFileURL(scratchRequire.resolve('react-dom/client')).href)
 const clientSource = await fs.readFile(join(pluginDir, 'client.js'), 'utf8')
+
 /**
- * The capture-health watchdog judges the input one window at a time, thirty seconds each —
- * correct for a meeting, far too long for a test. A scenario that exercises the watchdog sets
- * this to a number of milliseconds, which shortens that one constant in the client source and
- * nothing else: the real judgement, the real card and the real recovery path still run
- * unchanged.
+ * Shorten the capture-check timings (in seconds) through the real settings route, so a
+ * scenario that exercises the watchdog need not wait the real ten and twenty seconds. The
+ * panel reads the settings when it mounts, exactly as it does for a person who changed them
+ * under Meeting management → Settings; the judgement itself is untouched.
+ * @param seconds - What both timings are set to.
  */
-let healthWindowMs = null
+async function setCaptureTiming(seconds) {
+  const response = await bridgeFetch('/meeting-room/transcript', {
+    method: 'POST',
+    body: JSON.stringify({ captureFirstSeconds: seconds, captureWindowSeconds: seconds }),
+  })
+  if (!response.ok) throw new Error(`setting the capture timing failed: ${response.status}`)
+}
 
 /** Timers of the current "page"; a reload clears them, as leaving a page really does. */
 let teardownPage = () => {}
@@ -188,11 +195,8 @@ function loadPage() {
   let definition = null
   window.__ModuleLoader__ = { load(value) { definition = value } }
   // The bundle is a plain script that registers itself on window.__ModuleLoader__.
-  const source = healthWindowMs === null
-    ? clientSource
-    : clientSource.replace('windowMs: 30 * 1000,', `windowMs: ${healthWindowMs},`)
   // eslint-disable-next-line no-new-func
-  new Function(source)()
+  new Function(clientSource)()
   const client = definition.factory((name) => (name === '@deepseek-ai/dsh-client-ui-primitives' ? undefined : scratchRequire(name)))
 
   const dictionaries = {}
@@ -419,11 +423,11 @@ const scenarios = {
    * 录音在跑，但麦克风送来的全是绝对静音（被静音、选错设备、设备坏了）。
    *
    * 这是本次要防的「静默失败」：时钟在走、按钮正常，实录一个字都没有，人要到会议结束才发现。
-   * 巡检窗口在测试里缩到 1.2 秒（真实是 30 秒），此外全部是真实逻辑。先正常说两句、再让麦克风
-   * 变哑——整场累计的判据会被开头那几句「糊住」，只有按窗口判才能发现中途失效。
+   * 巡检的两个时间通过真实的设置接口都改成 1 秒（默认首次 10 秒、之后 20 秒），此外全部是真实逻辑。
+   * 先正常说两句、再让麦克风变哑——整场累计的判据会被开头那几句「糊住」，只有按窗口判才能发现中途失效。
    */
   async silent() {
-    healthWindowMs = 1200
+    await setCaptureTiming(1)
     speechReturnsNothing = false
     const page = loadPage()
     sessions.ensureMeetingForSession(hostCtx, { id: 'session-silent', header: { createdAt: Date.now() } })
@@ -437,7 +441,7 @@ const scenarios = {
     const feeding = setInterval(() => speak(0, 12), 200)
     const card = await waitFor(() => view.host.textContent.includes('录音采集异常'), 25000, '静音：提示卡出现')
     clearInterval(feeding)
-    expect(card !== null, '30 秒没有有效音频时弹出提示卡（哪怕开头是正常的）')
+    expect(card !== null, '一个检测窗口内没有有效音频时弹出提示卡（哪怕开头是正常的）')
     const question = await waitFor(() => view.host.textContent.includes('这场会议是否已经开始了'), 5000, '静音：先问会议是否开始')
     expect(question !== null, '提示卡先问「这场会议是否已经开始了」')
     expect(view.host.textContent.includes('绝对静音'), '提示卡说出「绝对静音」这个具体原因')
@@ -496,7 +500,8 @@ const scenarios = {
     await stopMeeting(back)
     await waitFor(() => recordingFor('session-silent') === undefined, 25000, '静音：停止')
     await back.unmount()
-    healthWindowMs = null
+    await setCaptureTiming(10)
+    await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
   },
 
   /**
@@ -504,7 +509,7 @@ const scenarios = {
    * 这是「没有有效录音」的另一半：不是没声音，是声音没有变成文字。
    */
   async norec() {
-    healthWindowMs = 1200
+    await setCaptureTiming(1)
     speechReturnsNothing = true
     const page = loadPage()
     sessions.ensureMeetingForSession(hostCtx, { id: 'session-norec', header: { createdAt: Date.now() } })
@@ -524,7 +529,8 @@ const scenarios = {
     await stopMeeting(view)
     await waitFor(() => recordingFor('session-norec') === undefined, 25000, '不出字：停止')
     await view.unmount()
-    healthWindowMs = null
+    await setCaptureTiming(10)
+    await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
   },
 }
 

@@ -36,9 +36,9 @@
 
 ## 2. 本次落地的机制
 
-### 2.1 采集健康巡检（30 秒一个窗口）
+### 2.1 采集健康巡检（按窗口判，时间是设置项）
 
-`client.js` 的 `CAPTURE_HEALTH`、`captureIllness`、`windowVerdict`、`runWatchdog`：采集期间每 2 秒看一次，
+`client.js` 的 `CAPTURE_HEALTH`、`captureIllness`、`windowVerdict`、`runWatchdog`：采集期间每秒看一次，
 异常时按**具体原因**提示，而不是笼统说「没声音」。
 
 | 判据 | 触发条件 | 防住的故障 |
@@ -47,13 +47,14 @@
 | `stall` | 曾经有块，但 20 秒没有新块 | 采集中途卡死，页面还活着、时钟还在走 |
 | `micLost` | 音轨 `onended`，或 `onmute` 持续 ≥4 秒 | 设备被拔、被别的程序抢走、被系统静音 |
 | `suspended` | `AudioContext.state === 'suspended'` | 系统睡眠/锁屏把音频上下文挂起 |
-| `dead` | 一个窗口（30 秒）内峰值仍低于 0.005 | 绝对静音：设备被静音、零增益、选错输入 |
+| `dead` | 一个检测窗口内峰值仍低于 0.005 | 绝对静音：设备被静音、零增益、选错输入 |
 | `noVoice` | 一个窗口内人声不足 300 毫秒 | 麦克风离太远、增益过低，只有底噪 |
 | `noText` | 一个窗口内 ≥2 个 cue 且无一条文字 | 音频在、识别不出字（模型/输入源问题） |
 | `recognizerFailed` | 连续 3 次识别请求失败 | 识别服务不可用，录音在但转写全丢 |
 
 - 前五个**不等窗口**：`micLost`/`suspended` 立刻，`noBlocks`/`stall` 20 秒；
-  后三类等一个完整的 30 秒窗口，每个窗口独立下结论（整场累计会被开头一声爆音「糊住」）。
+  后三类等一个完整的检测窗口，每个窗口独立下结论（整场累计会被开头一声爆音「糊住」）；
+  窗口长度是设置项：`captureFirstSeconds`（首次检测，默认 10 秒）与 `captureWindowSeconds`（会议过程中检测，默认 20 秒）。
 - 判据是**输入的实测数据**，不是会议状态：`active.life` 由每个采集块累加
   （`blocks`、`lastBlockAt`、`maxPeak`、`voiceMs`、`cues`、`textCues`、`failures`），
   块峰值由 `blockPeak` 计算——RMS 分不清「安静的房间」和「被静音的麦克风」，峰值可以。
@@ -123,7 +124,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
   「采集：⚠ <原因>（已录 X，峰值 Y）」（面板报了异常）、
   「采集：⚠ 已录 X，录音文件仍是 0 字节——没有收到任何音频」、
   「采集：⚠ 已录 X，实录 0 段——有音频，但没有识别出文字」；
-  后两种由宿主**自己**在 30 秒时判定，不依赖面板；面板报告输入正常时写「录音输入：正常（…）」；
+  后两种由宿主**自己**按设置的时间判定（`captureCheckSeconds`），不依赖面板；面板报告输入正常时写「录音输入：正常（…）」；
 - 已停止但没有文字时给「采集：本场没有识别到任何文字，录音文件已保存但实录为空」，
   与面板停止提示同口径；
 - 有警告时统一附一句「确认这场会议是否已经开始；若已开始请排查麦克风，修好后点
@@ -155,7 +156,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 | --- | --- | --- | --- | --- | --- |
 | A1 | 统计采集块数与最后到达时刻，20 秒无块判为断开 | 采集链路没起来/中途卡死，页面正常 | 本次新增（`CAPTURE_HEALTH.stallMs`、`captureIllness`） | P0 | 小 |
 | A2 | 用块峰值判「绝对静音」，阈值 0.005 | 设备被静音、零增益、选错输入，仍显示在录 | 本次新增（`blockPeak`、`deadPeak`） | P0 | 小 |
-| A3 | 用窗口内人声时长判「听不到人声」，30 秒窗口里 ≥300 毫秒 | 麦克风离太远、增益过低，只有底噪 | 本次新增（`voiceMs`、`minVoiceMs`） | P0 | 小 |
+| A3 | 用窗口内人声时长判「听不到人声」，一个检测窗口里 ≥300 毫秒 | 麦克风离太远、增益过低，只有底噪 | 本次新增（`voiceMs`、`minVoiceMs`） | P0 | 小 |
 | A4 | 检测 `AudioContext` 挂起并先自动 `resume()` | 系统睡眠/锁屏后音频上下文不再出块 | 本次新增（`beginCapture` 的 `audio.onstatechange`） | P0 | 小 |
 | A5 | 监听音轨 `ended`/`mute`（持续 ≥4 秒）/`unmute` | 拔设备、被其他程序抢麦、系统静音 | 本次新增（`watchMicTrack`） | P0 | 小 |
 | A6 | 一键重新获取麦克风，不重开会议、不丢已录内容 | 换设备/恢复后只能重开一场，前半场作废 | 本次新增（`reacquireMic`） | P0 | 中 |
@@ -213,7 +214,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 | E2 | 会议 period 由 `startedAt` 派生，改类型即重算 | 跨午夜/跨周的会进错桶，跨会查询漏掉 | 已有（`periodOf`；`/kind` 与 `/start` 都重算） | P1 | 小 |
 | E3 | 长暂停 10 分钟提醒，但不自动停止 | 会议被忘在暂停态，整场没录 | 已有（`pauseLongHint`） | P1 | 小 |
 | E4 | 系统睡眠/唤醒后主动复检并重取麦克风 | 唤醒后 WebAudio 静默不恢复，后半场全空 | 建议 | P0 | 中 |
-| E5 | 巡检使用单调时钟（`performance.now`）并处理系统时间跳变 | 改时间/对时导致「30 秒」判据错乱 | 建议 | P1 | 小 |
+| E5 | 巡检使用单调时钟（`performance.now`）并处理系统时间跳变 | 改时间/对时导致检测窗口的时长错乱 | 建议 | P1 | 小 |
 | E6 | 跨天会议在标题/周期上显式提示「已跨日」 | 长会归到错误日期，次日复盘查不到 | 建议 | P2 | 小 |
 
 ### 3.6 权限与隐私
@@ -235,7 +236,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 | G1 | 面板健康提示卡（两段式问答 + 清单 + 重取 + 抑制） | 用户面对空实录不知道从哪查 | 本次新增（`runWatchdog`、`answerMeetingStarted`、`answerMeetingNotStarted`、`dismissHealth`、`healthCard`） | P0 | 中 |
 | G2 | 心跳携带聚合采集计数，宿主可判活 | 面板不在屏幕前时无人知道采集是否正常 | 本次新增（`keepCaptureAlive` 的 `snapshot`、`captureSnapshot`；`/alive`） | P0 | 中 |
 | G3 | `meeting_session status` 增加「采集」行 | Agent 与用户从对话里就能看出异常 | 本次新增（`meetingSession`、`captureWarnings`、`CAPTURE_REASON_TEXT`） | P0 | 小 |
-| G4 | 宿主侧实录 0 段 / 录音 0 字节告警（30 秒后，不依赖面板） | 前端坏了也不至于无人察觉 | 本次新增（`/alive` 白名单计数、`captureWarnings`） | P0 | 小 |
+| G4 | 宿主侧实录 0 段 / 录音 0 字节告警（按设置的时间，不依赖面板） | 前端坏了也不至于无人察觉 | 本次新增（`/alive` 白名单计数、`captureWarnings`） | P0 | 小 |
 | G5 | 5 分钟整理循环转达采集异常 | 异常只出现在角落提示里，被忽略 | 本次新增（`SCRIBE_REMINDER_PROMPT`、`MEETING_SCRIBE_SKILL`） | P1 | 小 |
 | G6 | 关键路径结构化日志（收尾、恢复、扫表、落盘失败） | 事后无法复盘「哪一步没执行」 | 已有（`ctx.logger` 调用：`index.js`、`host-tools.js`、`host-persistence.js`） | P1 | 小 |
 | G7 | `/version` 报插件版本、`/list` 列出录音与产物 | 现场说不清装的是哪个版本、文件在不在 | 已有（`/version`、`/list`） | P2 | 小 |
@@ -383,7 +384,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
    `SCRIBE_REMINDER_PROMPT` 含「采集：」；
 5. 宿主白名单：`/alive` 后 `captureHealth` 只留数值计数与 `reason`/`at`，多传字段丢弃，
    非法值夹成数字、未知原因清空；
-6. 宿主独立判断：删掉 `captureHealth` 并把 `startedAt` 前移 130 秒后，
+6. 宿主独立判断：删掉 `captureHealth` 并把 `startedAt` 前移到设置的时间之后，
    status 分别报「0 字节」与「实录 0 段」，停止后报「本场没有识别到任何文字」；
 7. **诊断不落盘**：`persistence.recordOf(meeting)` 不含 `captureHealth`（`recordOf` 已把它与
    `captureSeenAt`/`captureLease` 一起剔除，重启后不会恢复一层瞬时状态）；
@@ -404,7 +405,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 
 | 场景 | 操作 | 预期 |
 | --- | --- | --- |
-| 系统静音 | Windows 音量合成器把应用静音 | 电平条贴底；约 30 秒出「绝对静音」与排查清单第 1 条 |
+| 系统静音 | Windows 音量合成器把应用静音 | 电平条贴底；约 10 秒（默认首次检测）出「绝对静音」与排查清单第 1 条 |
 | 选错设备 | 把默认输入改成显示器麦克风 | 同上；点「重新获取麦克风」后恢复 |
 | 拔 USB 麦克风 | 录音中拔掉 | ≤5 秒出「麦克风已断开」；插回后点重取即恢复，录音文件连续 |
 | 蓝牙耳机 | 录音中切到耳机/切走 | 提示断开或无人声；重取后恢复 |

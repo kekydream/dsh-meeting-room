@@ -77,7 +77,7 @@ import { ensureMeetingForSession, meetingForSession, captureIsLive, staleCapture
 import { relabelFromRecording, knownSpeakerLabels } from './host-speaker.js'
 import { centroidsOf } from './host-voices.js'
 import { normalizeText } from './host-text.js'
-import { readTranscriptSettings } from './host-transcript.js'
+import { readTranscriptSettings, captureCheckSeconds } from './host-transcript.js'
 
 // Re-export regex constants and seenText so consumers can import from this module.
 export {
@@ -174,11 +174,16 @@ const CAPTURE_REASON_TEXT = {
 }
 
 /**
- * How long a recording may run before the host, left to its own files, calls an empty one
- * out. It matches the panel's judgement window: thirty seconds without a single byte or a
- * single cue is worth a question, where a quiet opening minute is not.
+ * The capture-check timings the host falls back on when no panel is reporting, taken from the
+ * same settings the panel judges by (`captureCheckSeconds`). A file with no bytes at all after
+ * the first-check interval is a hard fact; a transcript with no cue yet is softer evidence —
+ * a quiet opening is ordinary — so that one waits for a whole in-meeting interval.
+ * @param kind - `first` or `window`.
+ * @returns the interval in seconds.
  */
-const CAPTURE_WARN_SECONDS = 30
+function captureWarnSeconds(kind) {
+  return captureCheckSeconds()[kind]
+}
 
 /**
  * The label for one kind, for text a person reads or the picker searches.
@@ -2004,9 +2009,10 @@ export async function readTranscript(args, exec) {
  * This is the host's own answer to "the meeting is running but nothing is being recorded",
  * and it deliberately does not depend on the browser panel: the panel reports its counters on
  * the heartbeat (`/alive`), but a panel that was closed — or a page that is on another screen —
- * still leaves two facts here. A writer with zero bytes after thirty seconds means no audio
- * ever arrived; a meeting with plenty of recorded seconds and no cue at all means audio arrived
- * and the recogniser produced nothing. Both are the silent failure this check exists for.
+ * still leaves two facts here. A writer with zero bytes after the first-check interval means
+ * no audio ever arrived; a meeting with plenty of recorded seconds and no cue at all means
+ * audio arrived and the recogniser produced nothing. Both are the silent failure this check
+ * exists for.
  * @param meeting - Meeting record.
  * @param recording - Whether a capture is attached right now.
  * @param now - Current time, for tests.
@@ -2014,6 +2020,7 @@ export async function readTranscript(args, exec) {
  */
 function captureWarnings(meeting, recording, now = Date.now()) {
   const lines = []
+  let warned = false
   const startedAt = typeof meeting.startedAt === 'number' ? meeting.startedAt : now
   const elapsed = Math.max(0, Math.round((now - startedAt) / 1000))
   const audioBytes = typeof meeting.audioBytes === 'number' ? meeting.audioBytes : 0
@@ -2026,27 +2033,31 @@ function captureWarnings(meeting, recording, now = Date.now()) {
     if (reported) {
       const what = CAPTURE_REASON_TEXT[health.reason] ?? '面板报告采集异常'
       lines.push(`采集：⚠ ${what}（已录 ${clockOf(elapsed)}，峰值 ${typeof health.peak === 'number' ? health.peak : 0}）`)
+      warned = true
     }
-    if (audioBytes === 0 && elapsed >= CAPTURE_WARN_SECONDS) {
+    if (audioBytes === 0 && elapsed >= captureWarnSeconds('first')) {
       // A hard fact whatever any panel says: nothing has reached the file.
       lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，录音文件仍是 0 字节——没有收到任何音频。`)
-    } else if (!fresh && meeting.segments.length === 0 && elapsed >= CAPTURE_WARN_SECONDS) {
+      warned = true
+    } else if (!fresh && meeting.segments.length === 0 && elapsed >= captureWarnSeconds('window')) {
       // No panel report to trust, so the file itself has to speak.
       lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，实录 0 段——有音频，但没有识别出文字。`)
+      warned = true
     } else if (fresh && !reported) {
       // The panel judged its last window and found nothing wrong: say so, with the numbers, so
       // an empty transcript in a quiet opening minute is not mistaken for a dead microphone.
       const voice = typeof health.voiceMs === 'number' ? (health.voiceMs / 1000).toFixed(1) : '0'
       const cues = typeof health.cues === 'number' ? health.cues : 0
       const textCues = typeof health.textCues === 'number' ? health.textCues : 0
-      lines.push(`录音输入：正常（已录 ${clockOf(elapsed)}；最近 30 秒：人声 ${voice} 秒，识别 ${textCues}/${cues} 段有文字）`)
+      lines.push(`录音输入：正常（已录 ${clockOf(elapsed)}；最近一个检测窗口：人声 ${voice} 秒，识别 ${textCues}/${cues} 段有文字）`)
     }
   } else if (audioBytes > 0 && meeting.segments.length === 0) {
     // A finished meeting may legitimately hold no speech (nobody talked), so this is worded
     // as a fact to check rather than a verdict.
     lines.push('采集：本场没有识别到任何文字，录音文件已保存但实录为空。')
+    warned = true
   }
-  if (lines.length > 0) {
+  if (warned) {
     lines.push('提示：确认这场会议是否已经开始。若已开始，请用户排查麦克风（系统静音、输入设备选错、'
       + '隐私权限、被其他程序占用、硬件静音键），修好后在面板点「重新获取麦克风」，不必重开会议；'
       + '录音文件一直在保存，已录部分不会丢。')
@@ -2124,7 +2135,8 @@ export function meetingSession(args, exec, ctx) {
       + '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
       + '随后在几秒内开始录音（浏览器第一次会询问麦克风权限）。'
       + '若十几秒后仍未开始，请在面板点「开始记录」。'
-      + '录音开始 30 秒后若一直没有有效音频、或识别不到文字（之后每 30 秒检查一次），面板会弹出提示卡让用户确认会议是否已经开始，'
+      + '录音开始后默认 10 秒做第一次检测、之后每 20 秒一次（两个时间可在「会议管理 → 设置」里改）；'
+      + '一直没有有效音频、或识别不到文字时，面板会弹出提示卡让用户确认会议是否已经开始，'
       + '并给出麦克风排查清单；标题栏的「会议记录」按钮同时变成红色的「录音异常」，在别的对话里也能看到。'
   } else if (action !== 'status') {
     return `未知的 action：${action}。可用 create、record 或 status。`

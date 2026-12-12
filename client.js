@@ -101,19 +101,26 @@ window.__ModuleLoader__.load({
      * itself is judged: how loud the samples actually were, and whether any of them came back
      * as text.
      *
-     * The input is judged one window at a time, thirty seconds each. A whole meeting's totals
-     * cannot answer "is it recording NOW?": one loud pop when the microphone opens made the
-     * meeting look alive for the rest of its length, however dead the device was afterwards.
-     * Each window stands alone, so a device that stops delivering sound halfway through a
-     * meeting is caught thirty seconds later, and a meeting that has not started yet is asked
-     * about once and then left in peace until the person answers or the quiet reminder is
-     * clicked.
+     * The input is judged one window at a time. A whole meeting's totals cannot answer "is it
+     * recording NOW?": one loud pop when the microphone opens made the meeting look alive for
+     * the rest of its length, however dead the device was afterwards. Each window stands alone,
+     * so a device that stops delivering sound halfway through a meeting is caught one window
+     * later, and a meeting that has not started yet is asked about once and then left in peace
+     * until the person answers or the quiet reminder is clicked.
+     *
+     * How long a window lasts is a setting, not a constant of nature: the first check comes
+     * sooner (nothing has been proven yet, and a meeting that started with a dead microphone
+     * should hear about it quickly), later ones a little more slowly (a meeting in progress has
+     * quiet stretches that mean nothing). Both are changed under Meeting management → Settings
+     * and reach the capture loop through `applyCueSettings`.
      */
     const CAPTURE_HEALTH = {
-      /** Length of one judgement window; the first one starts when capture does. */
-      windowMs: 30 * 1000,
+      /** Length of the first window, which starts when capture does. A setting; this is the default. */
+      firstWindowMs: 10 * 1000,
+      /** Length of every later window. A setting; this is the default. */
+      windowMs: 20 * 1000,
       /** How often the watchdog looks at the input. */
-      tickMs: 2000,
+      tickMs: 1000,
       /** A capture that stops delivering samples is broken at once, not after a window. */
       stallMs: 20 * 1000,
       /** Peak amplitude under which the channel is dead rather than quiet (0 = digital zero). */
@@ -154,8 +161,9 @@ window.__ModuleLoader__.load({
     const WINDOW_REASONS = ['dead', 'noVoice', 'noText']
 
     /**
-     * Adopt the cue settings the host reports. The capture loop reads CUES on every block, so
-     * this takes effect on the next block rather than on the next meeting.
+     * Adopt the recording settings the host reports. The capture loop reads CUES on every block
+     * and the watchdog reads CAPTURE_HEALTH on every tick, so both take effect at once rather
+     * than at the next meeting.
      * @param stored - the transcript settings from the host.
      */
     function applyCueSettings(stored) {
@@ -171,6 +179,11 @@ window.__ModuleLoader__.load({
       }
       // Order matters: a minimum above the maximum would make every cue the maximum.
       if (CUES.minSeconds > CUES.maxSeconds) CUES.maxSeconds = CUES.minSeconds
+      // The capture-check timing lives in the same settings: seconds there, milliseconds here.
+      const first = Number(stored.captureFirstSeconds)
+      if (Number.isFinite(first) && first > 0) CAPTURE_HEALTH.firstWindowMs = first * 1000
+      const window = Number(stored.captureWindowSeconds)
+      if (Number.isFinite(window) && window > 0) CAPTURE_HEALTH.windowMs = window * 1000
     }
 
     /** Block RMS under which the microphone hears room noise rather than speech. */
@@ -523,6 +536,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       transcriptSilenceHold: '停顿多久算说完（秒）',
       transcriptSilenceRms: '静音判定阈值',
       transcriptCueHint: '录音在浏览器里切段：停顿超过「停顿多久算说完」就结束一段，最短一段之内的停顿不算切点。最长一段越小，文字上屏越快、请求越多；越大则相反。识别出的长句会按标点拆成「每行最多多少字」的行，语速快时特别有用。',
+      captureCheckTitle: '录音检测',
+      captureFirst: '首次检测（秒）',
+      captureWindow: '会议过程中检测（秒）',
+      captureCheckHint: '开始录音后，隔「首次检测」那么久做第一次检查，之后每隔「会议过程中检测」检查一次。每次只看最近这一段时间：没有收到有效声音，或者有声音却识别不出文字，面板就会问「这场会议是否已经开始了」，已开始则给出麦克风排查清单。数字越小提醒越快，但会议还没开始时也更容易被问到。范围 1–300 秒。',
       transcriptRules: '启用的规整规则',
       transcriptSave: '保存实录设置',
       speakerThreshold: '聚类的严格程度',
@@ -606,7 +623,7 @@ registerProcessor('meeting-capture', MeetingCapture)
       tabTerms: '会议术语',
       notesToggle: '手写笔记',
       helpToggle: '使用说明',
-      helpBody: '【开始与命名】\n· 点「开始记录」先弹出「这场会议叫什么？」：填会议名称、选我的角色（主持人／参会人／旁听三个按钮，或在右侧「其他角色」里自己写）、选会议类型（通用／晨会／复盘会／例会／总结会）。选类型会**自动把标题填成「类型 · 今天日期」**，也可以自己改；不想命名就点「留空并开始（稍后自动命名）」：标题可以留空，开始后头 5 分钟的内容会自动起一个标题，之后仍可在面板里改。\n· 一个会话对应一场会议；分支出来的会话各自独立，子代理与团队共享同一场会议。\n· 语音识别与声纹模型按需下载，面板会显示进度；点开始后若模型未就绪，会先准备再自动开录。\n\n【录制】\n· 「开始记录／停止」控制整场；「暂停／继续」用于中场休息，暂停期间不采集、时间轴保持连续，暂停超过 10 分钟会提醒一次（不会自动停止）。\n· 状态行显示已录时长与当前发言人；所有按钮都在面板最上面这一排。\n· 状态行右边是**实时输入电平**：说话时应有明显起伏，长时间不动就说明没有收到声音。录音开始 30 秒后仍没有有效音频、或识别不到文字时（之后每 30 秒检查一次），面板会弹出一张提示卡问「这场会议是否已经开始了」：还没开始就先继续录，状态行保留一行可点击的提醒；已经开始就给出麦克风排查清单，并可点「重新获取麦克风」在不重开会议的情况下换设备重采。录音在别的对话里进行时，标题栏的「会议记录」按钮会变成红色的「⚠ 录音异常」，点它就回到那场会议。\n\n【会议实录】\n· 自动跟随最新发言；你往上滚就自动取消跟随，并出现「回到最新」可以一键跳回。\n· 勾选多条实录 → 「合并为任务」：几句话讲的一件事合成一个任务草稿。\n· 点某条实录跳到那句录音播放；每条右侧「转为任务」把这一句变成任务。\n· 「更多」里可复制 SRT、复制纯文本、复制给模型订正的请求。\n\n【会议纪要】\n· 「生成纪要」出 Markdown，「导出 Word」出 .docx；两者都会弹出浏览器的下载保存对话框，纪要同时留在会议里可随时打开。\n· 「更多 → 会议术语」：每行一条，写成「错词=正确词」可在转写里自动替换，只写词则作为热词；边打字边保存。\n\n【要点与任务】\n· 两个页签都能直接增、改、删；任务是草稿，勾选后才算确认；任务可填负责人、时限、优先级。负责人与发言人姓名都从「会议管理 → 人员」的名册（含从钉钉同步过来的人）里取候选。\n· 想让模型来写，就在对话里说一句，例如「读一下本场会议实录，把要点和任务写进会议」——Agent 会用 meeting_write 落库。\n· 工作安排页签的「一键同步到钉钉/企业微信」按「会议管理 → 设置」里选的推送方式（群机器人／工作通知／两者）把**已确认**的任务发出去；没有配置目标时会告诉你原因；每条工作安排右侧还有「发送这条」，可以只发其中一条。\n\n【发言人】\n· 每个声纹标签直接填姓名：可以自己输入，也可以从名册下拉里选（输入即过滤）。\n· 「重新识别发言人」会从录音重新判断，用于识别当时模型还没就绪、或长会议只补标了后段的情况；结束录音时的补标默认已覆盖整场实录（可在「会议管理 → 设置」里改回按上限补）。\n· 给某个声音填上真实姓名，它会被记进声纹库（只存向量、不存音频）；别的会议再听到这个人，会给出「听起来像 X」的建议，**要你点「采用」才会写入**。阈值（人多/默认/人少）与声纹库的忘记/清空也在「设置」页。\n\n【评分（月度总结会）】\n· 只有类型是「总结会」时才出现评分页签：可从本月统计预填完成率，再逐人打分（课时／完成率／工作质量／学习参与）、写亮点与待改进、附依据。\n· 可导出 CSV 与 Excel；分数在人工确认前是草稿。\n\n【手写笔记】\n· 手写板：笔／橡皮／撤销／清空；轻点自动发现的一个字即可选中，长按约 0.6 秒可直接开始圈选。\n· 「识别为文字」用本机模型离线识别（约 43 毫秒一行），识别后可「转为任务」；「保存为图片」把整页存进会议记录。\n· 不录音也能写笔记、识别与转任务，第一次写入会自动建好这场会议。\n\n【打开会议与历史会议】\n· 动作行的「打开会议」是一个带搜索的下拉：按名称／日期／类型／实录关键词即时过滤，滚动到底自动加载更多，点名称或整行即可打开。\n· 查看历史会议时内容只读（历史内容不会被改动），可「打开原会话」或「返回本会话」；其中工作安排的「已确认」勾选是允许的 —— 那是发送它的前提，且只会写入该场会议。\n· 切换前若当前会议有内容：3 秒倒计时后自动保存再打开，也可选「立即保存并打开」或「不保存并打开」。\n\n【保存为文件 · 导入 · 关于】\n· 「更多 → 保存为文件」把这场会议打成**一个 zip 工程包**：会议记录、录音、以及纪要/图片等产出都在里面；右下角会显示进度提示（打包中 → 百分比 → 已保存到文件）。\n· 「会议管理 → 记录 → 导入会议」选择这样的 zip，就能把它导入本机（导入为新会议，不覆盖已有记录、不挂在任何会话上，重名文件自动改名），因此可以把一场会议带到另一台 DSH 上打开。\n· 「更多 → 关于」显示本机实际安装的**版本号**、作者与邮箱；发现 bug 或想提改进意见，点「发邮件」直接写给我，附上版本号与操作步骤即可。\n\n【会议管理（左侧栏）】\n· 记录：一场会议一条，显示时间、名称、类型与各项条数、摘要；「刷新」重新读取，「导入会议」导入工程包；点名称可在下方回看实录与播放。\n· 设置：群机器人 Webhook、钉钉应用（appKey／appSecret／agentId）与推送方式 —— 工作安排的「一键同步」就按这里的选择发送。\n· 人员：共享名单（姓名／手机／用户 ID），可手工维护，也可从钉钉通讯录同步部门；这份名单同时是任务负责人与发言人姓名的候选来源。\n· 术语：与「更多 → 会议术语」同一份内容。\n· 模型：识别用哪个模型在这里选 —— 内置的声纹与手写模型、以及从本地文件导入的更强模型；装好并通过大小与 sha256 校验才能启用，启用后只影响之后的识别。\n\n【数据都在本机】\n· 录音、实录、要点、任务、纪要、评分与笔记都保存在本机（$DSH_HOME/meeting-room），不上传云端；空会议不会落盘；历史文件不会被自动删除。',
+      helpBody: '【开始与命名】\n· 点「开始记录」先弹出「这场会议叫什么？」：填会议名称、选我的角色（主持人／参会人／旁听三个按钮，或在右侧「其他角色」里自己写）、选会议类型（通用／晨会／复盘会／例会／总结会）。选类型会**自动把标题填成「类型 · 今天日期」**，也可以自己改；不想命名就点「留空并开始（稍后自动命名）」：标题可以留空，开始后头 5 分钟的内容会自动起一个标题，之后仍可在面板里改。\n· 一个会话对应一场会议；分支出来的会话各自独立，子代理与团队共享同一场会议。\n· 语音识别与声纹模型按需下载，面板会显示进度；点开始后若模型未就绪，会先准备再自动开录。\n\n【录制】\n· 「开始记录／停止」控制整场；「暂停／继续」用于中场休息，暂停期间不采集、时间轴保持连续，暂停超过 10 分钟会提醒一次（不会自动停止）。\n· 状态行显示已录时长与当前发言人；所有按钮都在面板最上面这一排。\n· 状态行右边是**实时输入电平**：说话时应有明显起伏，长时间不动就说明没有收到声音。录音开始后默认 10 秒做第一次检测、之后每 20 秒一次（两个时间都可在「会议管理 → 设置 → 实录设置」里改）。一段时间内没有有效音频、或识别不到文字时，面板会弹出一张提示卡问「这场会议是否已经开始了」：还没开始就先继续录，状态行保留一行可点击的提醒；已经开始就给出麦克风排查清单，并可点「重新获取麦克风」在不重开会议的情况下换设备重采。录音在别的对话里进行时，标题栏的「会议记录」按钮会变成红色的「⚠ 录音异常」，点它就回到那场会议。\n\n【会议实录】\n· 自动跟随最新发言；你往上滚就自动取消跟随，并出现「回到最新」可以一键跳回。\n· 勾选多条实录 → 「合并为任务」：几句话讲的一件事合成一个任务草稿。\n· 点某条实录跳到那句录音播放；每条右侧「转为任务」把这一句变成任务。\n· 「更多」里可复制 SRT、复制纯文本、复制给模型订正的请求。\n\n【会议纪要】\n· 「生成纪要」出 Markdown，「导出 Word」出 .docx；两者都会弹出浏览器的下载保存对话框，纪要同时留在会议里可随时打开。\n· 「更多 → 会议术语」：每行一条，写成「错词=正确词」可在转写里自动替换，只写词则作为热词；边打字边保存。\n\n【要点与任务】\n· 两个页签都能直接增、改、删；任务是草稿，勾选后才算确认；任务可填负责人、时限、优先级。负责人与发言人姓名都从「会议管理 → 人员」的名册（含从钉钉同步过来的人）里取候选。\n· 想让模型来写，就在对话里说一句，例如「读一下本场会议实录，把要点和任务写进会议」——Agent 会用 meeting_write 落库。\n· 工作安排页签的「一键同步到钉钉/企业微信」按「会议管理 → 设置」里选的推送方式（群机器人／工作通知／两者）把**已确认**的任务发出去；没有配置目标时会告诉你原因；每条工作安排右侧还有「发送这条」，可以只发其中一条。\n\n【发言人】\n· 每个声纹标签直接填姓名：可以自己输入，也可以从名册下拉里选（输入即过滤）。\n· 「重新识别发言人」会从录音重新判断，用于识别当时模型还没就绪、或长会议只补标了后段的情况；结束录音时的补标默认已覆盖整场实录（可在「会议管理 → 设置」里改回按上限补）。\n· 给某个声音填上真实姓名，它会被记进声纹库（只存向量、不存音频）；别的会议再听到这个人，会给出「听起来像 X」的建议，**要你点「采用」才会写入**。阈值（人多/默认/人少）与声纹库的忘记/清空也在「设置」页。\n\n【评分（月度总结会）】\n· 只有类型是「总结会」时才出现评分页签：可从本月统计预填完成率，再逐人打分（课时／完成率／工作质量／学习参与）、写亮点与待改进、附依据。\n· 可导出 CSV 与 Excel；分数在人工确认前是草稿。\n\n【手写笔记】\n· 手写板：笔／橡皮／撤销／清空；轻点自动发现的一个字即可选中，长按约 0.6 秒可直接开始圈选。\n· 「识别为文字」用本机模型离线识别（约 43 毫秒一行），识别后可「转为任务」；「保存为图片」把整页存进会议记录。\n· 不录音也能写笔记、识别与转任务，第一次写入会自动建好这场会议。\n\n【打开会议与历史会议】\n· 动作行的「打开会议」是一个带搜索的下拉：按名称／日期／类型／实录关键词即时过滤，滚动到底自动加载更多，点名称或整行即可打开。\n· 查看历史会议时内容只读（历史内容不会被改动），可「打开原会话」或「返回本会话」；其中工作安排的「已确认」勾选是允许的 —— 那是发送它的前提，且只会写入该场会议。\n· 切换前若当前会议有内容：3 秒倒计时后自动保存再打开，也可选「立即保存并打开」或「不保存并打开」。\n\n【保存为文件 · 导入 · 关于】\n· 「更多 → 保存为文件」把这场会议打成**一个 zip 工程包**：会议记录、录音、以及纪要/图片等产出都在里面；右下角会显示进度提示（打包中 → 百分比 → 已保存到文件）。\n· 「会议管理 → 记录 → 导入会议」选择这样的 zip，就能把它导入本机（导入为新会议，不覆盖已有记录、不挂在任何会话上，重名文件自动改名），因此可以把一场会议带到另一台 DSH 上打开。\n· 「更多 → 关于」显示本机实际安装的**版本号**、作者与邮箱；发现 bug 或想提改进意见，点「发邮件」直接写给我，附上版本号与操作步骤即可。\n\n【会议管理（左侧栏）】\n· 记录：一场会议一条，显示时间、名称、类型与各项条数、摘要；「刷新」重新读取，「导入会议」导入工程包；点名称可在下方回看实录与播放。\n· 设置：群机器人 Webhook、钉钉应用（appKey／appSecret／agentId）与推送方式 —— 工作安排的「一键同步」就按这里的选择发送。\n· 人员：共享名单（姓名／手机／用户 ID），可手工维护，也可从钉钉通讯录同步部门；这份名单同时是任务负责人与发言人姓名的候选来源。\n· 术语：与「更多 → 会议术语」同一份内容。\n· 模型：识别用哪个模型在这里选 —— 内置的声纹与手写模型、以及从本地文件导入的更强模型；装好并通过大小与 sha256 校验才能启用，启用后只影响之后的识别。\n\n【数据都在本机】\n· 录音、实录、要点、任务、纪要、评分与笔记都保存在本机（$DSH_HOME/meeting-room），不上传云端；空会议不会落盘；历史文件不会被自动删除。',
       inkNote: '笔记文字',
       documents: '会议文档',
       openDocument: '查看',
@@ -981,6 +998,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       transcriptSilenceHold: 'Pause that ends a cue (s)',
       transcriptSilenceRms: 'Silence threshold',
       transcriptCueHint: 'Cues are cut in the browser: a pause longer than the hold ends a cue, and no pause inside the shortest cue counts. A smaller maximum puts words on screen sooner at the cost of more requests; a larger one does the opposite.',
+      captureCheckTitle: 'Capture check',
+      captureFirst: 'First check (seconds)',
+      captureWindow: 'During the meeting (seconds)',
+      captureCheckHint: 'After recording starts, the input is first checked once the first interval has passed, then again after every interval of the second length. Each check looks only at that recent stretch: when no usable sound arrived, or sound arrived but no text came back, the panel asks "has this meeting already started?" and, once it has, offers the microphone checklist. Smaller numbers warn sooner but also ask sooner while the meeting has not begun. Range 1–300 seconds.',
       transcriptRules: 'Normalisation rules enabled',
       transcriptSave: 'Save transcript settings',
       speakerThreshold: 'How strictly voices are separated',
@@ -1065,7 +1086,7 @@ registerProcessor('meeting-capture', MeetingCapture)
       tabTerms: 'Terms',
       notesToggle: 'Handwritten note',
       helpToggle: 'Help',
-      helpBody: '[Starting and naming]\n· Start recording opens "Name this meeting": the name, your role (host / attendee / observer buttons, or your own words under Other role) and the type (general / briefing / review / weekly / monthly). Choosing a type fills the title as "type · today" and you can still edit it; "Start with no name" leaves the title empty on purpose: the first five minutes name the meeting automatically, and it can still be renamed in the panel.\n· One conversation owns one meeting; forks get their own, and subagents share the conversation\'s meeting.\n· Speech and speaker models download on demand with progress in the panel; a Start before they are ready prepares them and then records automatically.\n\n[Recording]\n· Start/Stop runs the meeting; Pause/Resume covers a break — nothing is captured while paused and the timeline stays continuous, with one reminder after 10 minutes (never an automatic stop).\n· The status line shows elapsed time and who is speaking, with a live input level beside it: it should move noticeably while someone speaks, and a flat bar means no sound is arriving. Thirty seconds in, and every thirty seconds after, a stretch with no usable audio or no text at all makes the panel ask "has this meeting already started?" — not yet keeps recording with a clickable reminder in the status line, already started brings up the microphone checklist and a "get the microphone again" button that swaps the device without restarting the meeting. While the meeting records in another conversation, the header\'s "Meeting notes" button turns into a red "Capture problem" that takes you back to it.\n\n[Transcript]\n· It follows the newest cue; scrolling up turns following off and offers "Jump to newest".\n· Tick several cues and choose "Merge into task" to make one assignment out of them.\n· Clicking a cue plays from that sentence; "to task" on a row turns that one sentence into an assignment.\n· The More menu copies SRT, plain text, or a correction request for a model.\n\n[Minutes]\n· "Minutes" writes Markdown and "Export Word" writes .docx; both open the browser\'s save dialog, and the minutes also stay in the meeting for later.\n· More → Meeting terms: one per line, "wrong=right" is replaced in the transcript, a bare word becomes a hot word; edits save as you type.\n\n[Points and tasks]\n· Both tabs add, edit and delete directly. Tasks are drafts until ticked as confirmed, and carry an owner, a due time and a priority. Owners and speaker names are suggested from the roster on Meeting management → People, including the people synced from DingTalk.\n· To let the model write them, say so in the conversation ("read this meeting\'s transcript and write the points and tasks into the meeting") — the agent stores them with meeting_write.\n· "Send to DingTalk / WeCom" in the tasks tab sends the CONFIRMED assignments the way Meeting management → Settings chose (group robot, work notification, or both), and says why when nothing is configured. Each row also has "Send this one" for a single assignment.\n\n[Speakers]\n· Each voice label takes a name: type it, or pick from the roster dropdown (typing filters it).\n· "Identify speakers again" re-reads the recording — for a meeting whose model was not ready, or a long one the stop-time backfill only partly covered; the stop-time pass now covers every cue by default (changeable under Meeting management → Settings).\n· Naming a voice remembers it in the voice library (vectors only, never audio); another meeting suggests "sounds like X" for that person, and nothing is written until you press Use this name. The threshold presets and the library (forget / clear) live in Settings too.\n\n[Scores (monthly review)]\n· The score tab appears for a monthly meeting only: prefill completion from the month\'s tasks, then score each person (hours / completion / quality / learning), note what went well and what to improve, and record the evidence.\n· CSV and Excel export are available; rows stay drafts until a human confirms them.\n\n[Handwritten notes]\n· The pad has pen, eraser, undo and clear; tap a discovered character to select it, or long-press about 0.6 s to start a lasso.\n· "Recognise" runs the local offline model (about 43 ms a line) and can turn the text into a task; "Save as image" stores the page in the meeting.\n· Notes, recognition and tasks work without recording: the first write creates the meeting.\n\n[Opening meetings and history]\n· "Open meeting" in the action row is a searchable dropdown: filter by name, date, type or transcript words, scroll to load more, and click the name or the row to open it.\n· A past meeting opens read-only (history is never edited), with "Open its conversation" and "Back to this session"; ticking "confirmed" on an assignment is allowed there — it is the step sending needs, and it is written to that meeting.\n· If the current meeting has content, switching counts down three seconds and saves first; you may also save immediately or open without saving.\n\n[Save as file · Import · About]\n· More → Save as file packs this meeting into ONE zip project: the record, the recording, and the artifacts (minutes, images). A notice in the bottom-right corner tracks it (packaging → percentage → saved to file).\n· Meeting management → Records → Import meeting takes such a zip back in (as a NEW meeting: nothing is overwritten, it belongs to no conversation, and clashing file names are renamed), which is how a meeting travels to another DSH.\n· More → About shows the version actually installed here, the author and the address; use "Email" to report a problem or an idea, with the version and what you did.\n\n[Meeting management (left sidebar)]\n· Records: one row per meeting with its time, name, type, counts and a preview; "Refresh" re-reads the list and "Import meeting" brings in a package; click a name to review its transcript and recording below.\n· Settings: group-robot webhooks, the DingTalk application (appKey / appSecret / agentId) and how results are pushed — the tasks tab\'s one-click send follows this choice.\n· People: the shared roster (name / phone / user id), maintained by hand or synced from DingTalk departments; it is also where task owners and speaker names are suggested from.\n· Terms: the same list as More → Meeting terms.\n· Models: which model recognition runs on — the built-in speaker and handwriting models, plus any stronger model imported from a local file; a model must be installed and verified (size and sha256) before it can be chosen, and switching only affects later recognition.\n\n[Everything stays on this machine]\n· Recordings, transcripts, points, tasks, minutes, scores and notes live in $DSH_HOME/meeting-room and are never uploaded; an empty meeting is not written to disk, and history is never deleted automatically.',
+      helpBody: '[Starting and naming]\n· Start recording opens "Name this meeting": the name, your role (host / attendee / observer buttons, or your own words under Other role) and the type (general / briefing / review / weekly / monthly). Choosing a type fills the title as "type · today" and you can still edit it; "Start with no name" leaves the title empty on purpose: the first five minutes name the meeting automatically, and it can still be renamed in the panel.\n· One conversation owns one meeting; forks get their own, and subagents share the conversation\'s meeting.\n· Speech and speaker models download on demand with progress in the panel; a Start before they are ready prepares them and then records automatically.\n\n[Recording]\n· Start/Stop runs the meeting; Pause/Resume covers a break — nothing is captured while paused and the timeline stays continuous, with one reminder after 10 minutes (never an automatic stop).\n· The status line shows elapsed time and who is speaking, with a live input level beside it: it should move noticeably while someone speaks, and a flat bar means no sound is arriving. The input is first checked ten seconds after recording starts and then every twenty seconds (both adjustable under Meeting management → Settings); a stretch with no usable audio or no text at all makes the panel ask "has this meeting already started?" — not yet keeps recording with a clickable reminder in the status line, already started brings up the microphone checklist and a "get the microphone again" button that swaps the device without restarting the meeting. While the meeting records in another conversation, the header\'s "Meeting notes" button turns into a red "Capture problem" that takes you back to it.\n\n[Transcript]\n· It follows the newest cue; scrolling up turns following off and offers "Jump to newest".\n· Tick several cues and choose "Merge into task" to make one assignment out of them.\n· Clicking a cue plays from that sentence; "to task" on a row turns that one sentence into an assignment.\n· The More menu copies SRT, plain text, or a correction request for a model.\n\n[Minutes]\n· "Minutes" writes Markdown and "Export Word" writes .docx; both open the browser\'s save dialog, and the minutes also stay in the meeting for later.\n· More → Meeting terms: one per line, "wrong=right" is replaced in the transcript, a bare word becomes a hot word; edits save as you type.\n\n[Points and tasks]\n· Both tabs add, edit and delete directly. Tasks are drafts until ticked as confirmed, and carry an owner, a due time and a priority. Owners and speaker names are suggested from the roster on Meeting management → People, including the people synced from DingTalk.\n· To let the model write them, say so in the conversation ("read this meeting\'s transcript and write the points and tasks into the meeting") — the agent stores them with meeting_write.\n· "Send to DingTalk / WeCom" in the tasks tab sends the CONFIRMED assignments the way Meeting management → Settings chose (group robot, work notification, or both), and says why when nothing is configured. Each row also has "Send this one" for a single assignment.\n\n[Speakers]\n· Each voice label takes a name: type it, or pick from the roster dropdown (typing filters it).\n· "Identify speakers again" re-reads the recording — for a meeting whose model was not ready, or a long one the stop-time backfill only partly covered; the stop-time pass now covers every cue by default (changeable under Meeting management → Settings).\n· Naming a voice remembers it in the voice library (vectors only, never audio); another meeting suggests "sounds like X" for that person, and nothing is written until you press Use this name. The threshold presets and the library (forget / clear) live in Settings too.\n\n[Scores (monthly review)]\n· The score tab appears for a monthly meeting only: prefill completion from the month\'s tasks, then score each person (hours / completion / quality / learning), note what went well and what to improve, and record the evidence.\n· CSV and Excel export are available; rows stay drafts until a human confirms them.\n\n[Handwritten notes]\n· The pad has pen, eraser, undo and clear; tap a discovered character to select it, or long-press about 0.6 s to start a lasso.\n· "Recognise" runs the local offline model (about 43 ms a line) and can turn the text into a task; "Save as image" stores the page in the meeting.\n· Notes, recognition and tasks work without recording: the first write creates the meeting.\n\n[Opening meetings and history]\n· "Open meeting" in the action row is a searchable dropdown: filter by name, date, type or transcript words, scroll to load more, and click the name or the row to open it.\n· A past meeting opens read-only (history is never edited), with "Open its conversation" and "Back to this session"; ticking "confirmed" on an assignment is allowed there — it is the step sending needs, and it is written to that meeting.\n· If the current meeting has content, switching counts down three seconds and saves first; you may also save immediately or open without saving.\n\n[Save as file · Import · About]\n· More → Save as file packs this meeting into ONE zip project: the record, the recording, and the artifacts (minutes, images). A notice in the bottom-right corner tracks it (packaging → percentage → saved to file).\n· Meeting management → Records → Import meeting takes such a zip back in (as a NEW meeting: nothing is overwritten, it belongs to no conversation, and clashing file names are renamed), which is how a meeting travels to another DSH.\n· More → About shows the version actually installed here, the author and the address; use "Email" to report a problem or an idea, with the version and what you did.\n\n[Meeting management (left sidebar)]\n· Records: one row per meeting with its time, name, type, counts and a preview; "Refresh" re-reads the list and "Import meeting" brings in a package; click a name to review its transcript and recording below.\n· Settings: group-robot webhooks, the DingTalk application (appKey / appSecret / agentId) and how results are pushed — the tasks tab\'s one-click send follows this choice.\n· People: the shared roster (name / phone / user id), maintained by hand or synced from DingTalk departments; it is also where task owners and speaker names are suggested from.\n· Terms: the same list as More → Meeting terms.\n· Models: which model recognition runs on — the built-in speaker and handwriting models, plus any stronger model imported from a local file; a model must be installed and verified (size and sha256) before it can be chosen, and switching only affects later recognition.\n\n[Everything stays on this machine]\n· Recordings, transcripts, points, tasks, minutes, scores and notes live in $DSH_HOME/meeting-room and are never uploaded; an empty meeting is not written to disk, and history is never deleted automatically.',
       inkNote: 'Note text',
       documents: 'Meeting documents',
       openDocument: 'Open',
@@ -2007,7 +2028,7 @@ registerProcessor('meeting-capture', MeetingCapture)
      * Judge one finished window by what it actually delivered, not by what it should deliver.
      *
      * What the window holds is all that matters: a microphone that worked an hour ago says
-     * nothing about the last thirty seconds. Silence is read from the peak (a muted or dead
+     * nothing about the last few seconds. Silence is read from the peak (a muted or dead
      * device delivers next to nothing even when a quiet room would not), absence of speech
      * from the speech-level time, and a broken recogniser from cues that came back without a
      * word. One quiet stretch is not proof against a recogniser, so it takes two empty cues.
@@ -2015,13 +2036,24 @@ registerProcessor('meeting-capture', MeetingCapture)
      * @returns null when the window looks healthy, else `{ reason, urgent }`.
      */
     function windowVerdict(life) {
-      // Blocks stopped part-way through the window: the stall check above will name it next,
-      // but the window must not read as silence in the meantime.
-      if (life.windowBlocks === 0) return { reason: 'stall', urgent: true }
+      // Blocks stopped part-way through the window (or never started): the stall check names it
+      // on its own schedule, but the window must not read as silence in the meantime.
+      if (life.windowBlocks === 0) return { reason: life.blocks === 0 ? 'noBlocks' : 'stall', urgent: true }
       if (life.windowPeak < CAPTURE_HEALTH.deadPeak) return { reason: 'dead', urgent: true }
       if (life.windowVoiceMs < CAPTURE_HEALTH.minVoiceMs) return { reason: 'noVoice', urgent: false }
       if (life.windowCues >= CAPTURE_HEALTH.minEmptyCues && life.windowTextCues === 0) return { reason: 'noText', urgent: true }
       return null
+    }
+
+    /**
+     * How long the window being judged must last: the first one of a capture is short, so a
+     * meeting that began with a dead microphone hears of it quickly; the rest are longer,
+     * because a meeting in progress has quiet stretches that mean nothing.
+     * @param life - The capture's counters.
+     * @returns the window length in milliseconds.
+     */
+    function windowLength(life) {
+      return life.windows === 0 ? CAPTURE_HEALTH.firstWindowMs : CAPTURE_HEALTH.windowMs
     }
 
     /**
@@ -2785,6 +2817,8 @@ function periodBucketOf(startedAt, unit) {
         lastBlockAt: now,
         failures: 0,
         micLost: false,
+        // How many windows have been judged: none means the next one is the short first check.
+        windows: 0,
         windowStart: 0,
         windowBlocks: 0,
         windowPeak: 0,
@@ -2868,6 +2902,18 @@ function periodBucketOf(startedAt, unit) {
       // A 'Start' click that an unprepared model blocked: once the enable/download chain
       // reports ready, recording begins automatically instead of asking for another click.
       const [pendingStart, setPendingStart] = React.useState(false)
+
+      // The recording settings — where a cue is cut, and how soon the capture is checked — live
+      // on the host. Read them whenever the panel mounts: they used to arrive only after a
+      // visit to the management page, so a fresh page judged the input on the default timings
+      // whatever the person had saved.
+      React.useEffect(() => {
+        let live = true
+        void get('/transcript')
+          .then((value) => { if (live) applyCueSettings(value.transcript) })
+          .catch(() => undefined)
+        return () => { live = false }
+      }, [])
 
       // Check transcription readiness on mount; follow any in-progress download.
       React.useEffect(() => {
@@ -4612,10 +4658,12 @@ function periodBucketOf(startedAt, unit) {
         // is running, samples are flowing again. Its warning retires on the spot.
         const current = active.health
         if (current !== null && current !== undefined && !WINDOW_REASONS.includes(current.reason)) recoverCapture(active)
-        // The window is judged only once it has fully elapsed; then it starts over.
-        if (now - life.windowStart < CAPTURE_HEALTH.windowMs) return
+        // The window is judged only once it has fully elapsed — the first one soon, later ones
+        // more slowly — and then it starts over.
+        if (now - life.windowStart < windowLength(life)) return
         const verdict = windowVerdict(life)
         const spoke = life.windowTextCues > 0
+        life.windows += 1
         startWindow(life, now)
         if (verdict !== null) {
           raiseHealth(active, verdict)
@@ -8661,6 +8709,30 @@ function periodBucketOf(startedAt, unit) {
               }),
             ]),
             h('span', { key: 'cuehint', style: styles.hint }, t('transcriptCueHint')),
+            // When the input itself is checked. The first check comes soon after recording
+            // starts — a meeting that began with a dead microphone should hear of it quickly —
+            // and the ones through the meeting a little more slowly, because a meeting in
+            // progress has quiet stretches that mean nothing.
+            h('span', { key: 'capturetitle', style: styles.label }, t('captureCheckTitle')),
+            h('div', { key: 'capturecheck', style: styles.row }, [
+              h('span', { key: 'first', style: styles.status }, t('captureFirst')),
+              h(Field, {
+                key: 'firstvalue',
+                type: 'number',
+                style: styles.inlineInput,
+                value: String(transcriptDraft?.captureFirstSeconds ?? ''),
+                onChange: (event) => setTranscriptDraft((draft) => ({ ...(draft ?? transcript), captureFirstSeconds: Number(event.target.value) })),
+              }),
+              h('span', { key: 'window', style: styles.status }, t('captureWindow')),
+              h(Field, {
+                key: 'windowvalue',
+                type: 'number',
+                style: styles.inlineInput,
+                value: String(transcriptDraft?.captureWindowSeconds ?? ''),
+                onChange: (event) => setTranscriptDraft((draft) => ({ ...(draft ?? transcript), captureWindowSeconds: Number(event.target.value) })),
+              }),
+            ]),
+            h('span', { key: 'capturehint', style: styles.hint }, t('captureCheckHint')),
             h('span', { key: 'rulecount', style: styles.hint }, `${t('transcriptRules')}：${(transcriptDraft?.normalizeRules ?? []).length}/${transcriptRules.length}`),
             h('div', { key: 'transcriptactions', style: styles.row }, [
               h(Btn, { key: 'save', type: 'button', style: styles.button, onClick: () => { void saveTranscript() } }, t('transcriptSave')),

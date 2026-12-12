@@ -679,12 +679,17 @@ check('面板有采集健康巡检与提问卡，并能不重开会议地换设�
   && clientSource.includes('healthDead') && clientSource.includes('healthNoText'))
 check('采集健康计数随心跳报到宿主，且提示只在录到文字后撤下', clientSource.includes('function captureSnapshot')
   && clientSource.includes('recorder.levelHost') && clientSource.includes("t('healthRecovered')"))
-// 用户反馈：「2 分钟太长，要 30 秒」，以及「录到别的对话里就看不到提示」。判据改成 30 秒一个窗口
-// （整场累计会被开头一声爆音糊住，中途失效发现不了），提示要出现在任何对话里。
-check('采集判据是 30 秒一个窗口，而不是整场累计', clientSource.includes('windowMs: 30 * 1000,')
-  && clientSource.includes('function windowVerdict') && clientSource.includes('function startWindow')
+// 用户先要求把 2 分钟改成 30 秒，再要求做成设置：首次检测默认 10 秒、会议过程中默认 20 秒。
+// 判据按窗口算（整场累计会被开头一声爆音糊住，中途失效发现不了），提示要出现在任何对话里。
+check('采集判据按窗口算，两个检测时间是设置项（默认 10 秒与 20 秒）', clientSource.includes('firstWindowMs: 10 * 1000,')
+  && clientSource.includes('windowMs: 20 * 1000,') && clientSource.includes('function windowVerdict')
+  && clientSource.includes('function startWindow') && clientSource.includes('function windowLength')
+  && clientSource.includes('CAPTURE_HEALTH.firstWindowMs = first * 1000') && clientSource.includes('CAPTURE_HEALTH.windowMs = window * 1000')
   && clientSource.includes('WINDOW_REASONS') && clientSource.includes('life.windowPeak')
   && clientSource.includes('life.windowVoiceMs') && !clientSource.includes('healthDeadline'))
+check('面板挂载时就读取录音设置；管理页能改两个检测时间', clientSource.includes("get('/transcript')")
+  && clientSource.includes('captureFirstSeconds: Number(') && clientSource.includes('captureWindowSeconds: Number(')
+  && clientSource.includes("t('captureFirst')") && clientSource.includes("t('captureWindow')"))
 check('别的对话里也看得到采集异常：标题栏按钮变色，面板指明是哪一场',
   clientSource.includes('styles.headerAlert') && clientSource.includes("t('healthShort')")
   && clientSource.includes('const foreignCapture') && clientSource.includes("t('healthElsewhere')")
@@ -716,7 +721,8 @@ check('面板报来的采集计数被记下，只收白名单字段',
 check('采集健康报告不落盘', !persistence.recordOf(healthMeeting).includes('captureHealth'))
 check('采集健康相关的界面文案中英文都齐全',
   ['meterHint', 'stopNoTranscript', 'healthChecklist', 'healthReacquire', 'healthAsk', 'healthRecovered', 'healthDead', 'healthNoText',
-    'healthQuietHint', 'healthElsewhere', 'healthGoThere', 'healthShort']
+    'healthQuietHint', 'healthElsewhere', 'healthGoThere', 'healthShort',
+    'captureCheckTitle', 'captureFirst', 'captureWindow', 'captureCheckHint']
     .every((key) => clientSource.split(`${key}:`).length - 1 >= 2))
 const healthStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
 check('meeting_session 把面板报来的采集异常转达出来',
@@ -728,20 +734,24 @@ check('非法的采集计数被夹成数字、未知原因被丢弃', healthMeet
 healthMeeting.audioBytes = 3200
 const trustedStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
 check('面板报告输入正常时，宿主如实说明并保持安静', trustedStatus.includes('录音输入：正常')
-  && !trustedStatus.includes('采集：⚠'))
+  && !trustedStatus.includes('采集：⚠') && !trustedStatus.includes('提示：确认这场会议是否已经开始'))
 healthMeeting.audioBytes = 0
-// 面板没开着（或页面在别的标签页）：宿主只凭录音文件与实录自己判断。
+// 面板没开着（或页面在别的标签页）：宿主只凭录音文件与实录自己判断，节奏跟着设置走：
+// 「0 字节」等首次检测的时间（默认 10 秒），「0 段」等会议过程中的时间（默认 20 秒）。
 delete healthMeeting.captureHealth
-healthMeeting.startedAt = Date.now() - 29_000
+healthMeeting.startedAt = Date.now() - 9_000
 const earlyStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
-check('刚开录不到 30 秒时宿主不急着下结论', !earlyStatus.includes('采集：⚠'))
-healthMeeting.startedAt = Date.now() - 31_000
+check('刚开录不到「首次检测」时间时宿主不急着下结论', !earlyStatus.includes('采集：⚠'))
+healthMeeting.startedAt = Date.now() - 11_000
 const deadStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
-check('没有面板报告时，宿主自己发现「30 秒录音文件仍是 0 字节」',
+check('没有面板报告时，宿主在首次检测时间（默认 10 秒）后发现「录音文件仍是 0 字节」',
   deadStatus.includes('0 字节') && deadStatus.includes('确认这场会议是否已经开始'))
 healthMeeting.audioBytes = 3200
+const quietStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('有音频但还不满「会议过程中检测」时间时不误报 0 段', !quietStatus.includes('采集：⚠'))
+healthMeeting.startedAt = Date.now() - 21_000
 const noTextStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
-check('有音频但实录 0 段时，宿主报「没有识别出文字」',
+check('有音频但实录 0 段、过了会议过程中的检测时间，宿主报「没有识别出文字」',
   noTextStatus.includes('实录 0 段') && !noTextStatus.includes('0 字节'))
 await call('/stop', { meetingId: healthMeeting.id }, 'POST')
 const stoppedStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
@@ -973,6 +983,21 @@ check('每行字数越界会被夹住', (await call('/transcript', { maxLineChar
 check('越界的切句参数被夹到合法区间', (await call('/transcript', { maxChunkSeconds: 999, silenceRms: 99 }, 'POST')).value.transcript.maxChunkSeconds <= 30)
 check('最短大于最长时自动对齐', (await call('/transcript', { minChunkSeconds: 9, maxChunkSeconds: 3 }, 'POST')).value.transcript.maxChunkSeconds >= 9)
 check('不认识的规整规则被丢弃', (await call('/transcript', { normalizeRules: ['percent', '不存在'] }, 'POST')).value.transcript.normalizeRules.length === 1)
+// 录音检测的两个时间（用户要求做成管理界面的设置项）：默认首次 10 秒、会议过程中 20 秒。
+const transcriptTools = await import(`${plugin}/host-transcript.js`)
+check('录音检测时间默认首次 10 秒、会议过程中 20 秒', transcriptRead.value.transcript.captureFirstSeconds === 10
+  && transcriptRead.value.transcript.captureWindowSeconds === 20
+  && transcriptTools.captureCheckSeconds().first === 10)
+const timingWrite = await call('/transcript', { captureFirstSeconds: 5, captureWindowSeconds: 45 }, 'POST')
+check('录音检测的两个时间可写入并回读', timingWrite.value.transcript.captureFirstSeconds === 5
+  && timingWrite.value.transcript.captureWindowSeconds === 45
+  && (await call('/transcript')).value.transcript.captureWindowSeconds === 45
+  && transcriptTools.captureCheckSeconds().first === 5)
+const timingClamped = await call('/transcript', { captureFirstSeconds: 0, captureWindowSeconds: 9999 }, 'POST')
+check('录音检测的时间越界被夹到 1–300 秒', timingClamped.value.transcript.captureFirstSeconds === 1
+  && timingClamped.value.transcript.captureWindowSeconds === 300)
+await call('/transcript', { captureFirstSeconds: 10, captureWindowSeconds: 20 }, 'POST')
+check('录音检测恢复默认后宿主诊断也跟着恢复', transcriptTools.captureCheckSeconds().window === 20)
 await call('/transcript', { normalize: true, normalizeRules: textTools.DEFAULT_RULES, minChunkSeconds: 1.2, maxChunkSeconds: 12, silenceRms: 0.012, silenceHoldSeconds: 0.7, maxLineChars: 60 }, 'POST')
 const clientForM4 = await fs.readFile(join(here, 'client.js'), 'utf8')
 check('浏览器半边的切句参数来自设置而不是写死', clientForM4.includes('applyCueSettings') && clientForM4.includes('CUES.maxSeconds'))
