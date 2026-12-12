@@ -1,7 +1,8 @@
 # 发布清单（npm 与社区目录）
 
 本文件是**发布前照着做**的清单：先把包装到 npm，再把条目提交到社区插件目录。
-当前包版本见 `package.json`（`0.1.0-preview.8`，**尚未发布**；上一个已发布的是 `0.1.0-preview.7`）。
+当前包版本见 `package.json`（`0.1.0-preview.9`，**尚未发布**；上一个已发布的是 `0.1.0-preview.7`，
+`0.1.0-preview.8` 同样只存在于工作目录）。
 
 ## 一、发布到 npm
 
@@ -31,7 +32,7 @@ npm publish --tag preview
 
 发布后：
 
-- `npm view dsh-meeting-room dist-tags` 应显示 `preview: 0.1.0-preview.7`；
+- `npm view dsh-meeting-room dist-tags` 应显示 `preview: 0.1.0-preview.9`；
 - 国内镜像（npmmirror）会自动同步，用户安装会自动走镜像；
 - 想升级正式版：`npm dist-tag add dsh-meeting-room@<version> latest`。
 

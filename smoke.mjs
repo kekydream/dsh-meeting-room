@@ -660,6 +660,77 @@ check('meeting-scribe 的整理循环按会议 id 读写，提醒只认本场的
 check('开始录音被别的会议占用时，技能要求说明情况而不是重复请求',
   scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('另一场会议正在录音')
   && scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('不要重复请求'))
+// 录音故障的静默失败（用户反馈「电脑录音出故障，程序还在跑」）：面板要问「这场会议是否
+// 已经开始」，宿主则要能在没有面板的情况下自己看出「在录音但什么都没录到」。
+check('面板有采集健康巡检与提问卡，并能不重开会议地换设备', clientSource.includes('CAPTURE_HEALTH')
+  && clientSource.includes('function captureIllness') && clientSource.includes('function blockPeak')
+  && clientSource.includes('healthAsk') && clientSource.includes('healthNotYet')
+  && clientSource.includes('const reacquireMic') && clientSource.includes('resetCaptureHealth')
+  && clientSource.includes('healthDead') && clientSource.includes('healthNoText'))
+check('采集健康计数随心跳报到宿主，且提示只在录到文字后撤下', clientSource.includes('function captureSnapshot')
+  && clientSource.includes('recorder.levelHost') && clientSource.includes("t('healthRecovered')"))
+check('整理循环要求把采集异常转达给用户', scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('采集：')
+  && scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('重新获取麦克风')
+  && scribeSkillEarly.SCRIBE_REMINDER_PROMPT.includes('采集：'))
+
+// ---------------------------------------------------------------------------
+// 7f-3. 采集健康：宿主自己的判断，不依赖面板是否开着
+// ---------------------------------------------------------------------------
+const healthAgent = { agent: { session: { id: 'session-health' } } }
+sessions.ensureMeetingForSession(ctx, { id: 'session-health', header: { createdAt: started } })
+const healthStart = await call('/start', { sessionId: 'session-health', auto: true, lease: true }, 'POST')
+const healthMeeting = meetings.get(healthStart.value.meetingId)
+await call('/alive', {
+  meetingId: healthMeeting.id,
+  health: { blocks: 12, peak: 0.0004, voiceMs: 0, cues: 3, textCues: 0, failures: 0, reason: 'dead', secret: 'x' },
+}, 'POST')
+check('面板报来的采集计数被记下，只收白名单字段',
+  healthMeeting.captureHealth.reason === 'dead' && healthMeeting.captureHealth.peak === 0.0004
+  && healthMeeting.captureHealth.cues === 3 && healthMeeting.captureHealth.secret === undefined
+  && typeof healthMeeting.captureHealth.at === 'number')
+// 这份报告描述的是「某个页面此刻握着的那个设备」，重启后不该被恢复成一场「有输入问题」的会议。
+check('采集健康报告不落盘', !persistence.recordOf(healthMeeting).includes('captureHealth'))
+check('采集健康相关的界面文案中英文都齐全',
+  ['meterHint', 'stopNoTranscript', 'healthChecklist', 'healthReacquire', 'healthAsk', 'healthRecovered', 'healthDead', 'healthNoText']
+    .every((key) => clientSource.split(`${key}:`).length - 1 >= 2))
+const healthStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('meeting_session 把面板报来的采集异常转达出来',
+  healthStatus.includes('采集：') && healthStatus.includes('绝对静音') && healthStatus.includes('重新获取麦克风'))
+await call('/alive', { meetingId: healthMeeting.id, health: { blocks: 'abc', peak: null, reason: 42 } }, 'POST')
+check('非法的采集计数被夹成数字、未知原因被丢弃', healthMeeting.captureHealth.blocks === 0
+  && healthMeeting.captureHealth.peak === 0 && healthMeeting.captureHealth.reason === '')
+// 面板没开着（或页面在别的标签页）：宿主只凭录音文件与实录自己判断。
+delete healthMeeting.captureHealth
+healthMeeting.startedAt = Date.now() - 130_000
+const deadStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('没有面板报告时，宿主自己发现「2 分钟录音文件仍是 0 字节」',
+  deadStatus.includes('0 字节') && deadStatus.includes('确认这场会议是否已经开始'))
+healthMeeting.audioBytes = 3200
+const noTextStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('有音频但实录 0 段时，宿主报「没有识别出文字」',
+  noTextStatus.includes('实录 0 段') && !noTextStatus.includes('0 字节'))
+await call('/stop', { meetingId: healthMeeting.id }, 'POST')
+const stoppedStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('录音停止后，全程无文字的会议被明确说出来',
+  stoppedStatus.includes('采集：本场没有识别到任何文字'))
+// 面板把没开麦克风的会议交还之后，这场会议已经不存在：status 不能再挂着一条采集警告。
+sessions.ensureMeetingForSession(ctx, { id: 'session-health-release', header: { createdAt: started } })
+const releasedHealthStart = await call('/start', { sessionId: 'session-health-release', lease: true }, 'POST')
+await call('/alive', { meetingId: releasedHealthStart.value.meetingId, health: { blocks: 0, reason: 'noBlocks' } }, 'POST')
+await call('/release', { meetingId: releasedHealthStart.value.meetingId }, 'POST')
+const releaseAgent = { agent: { session: { id: 'session-health-release' } } }
+check('交还录音后不再残留采集警告',
+  tools.meetingSession({ action: 'status' }, releaseAgent, ctx).includes('还没有会议记录'))
+// 同一秒内开两场（停一场马上开下一场、或在另一个对话里开）：录音文件名不能撞。撞了的话，
+// 后一场会覆盖前一场的录音，而先被交还的空会议还会顺手把另一场刚建好的文件删掉。
+const sameSecondA = await call('/start', { sessionId: 'session-samestamp-a', lease: true }, 'POST')
+const sameSecondB = await call('/start', { sessionId: 'session-samestamp-b', lease: true }, 'POST')
+check('同一秒内开两场会议，录音文件名不撞车',
+  typeof sameSecondA.value.audioName === 'string' && typeof sameSecondB.value.audioName === 'string'
+  && sameSecondA.value.audioName !== sameSecondB.value.audioName)
+await call('/release', { meetingId: sameSecondA.value.meetingId }, 'POST')
+await call('/release', { meetingId: sameSecondB.value.meetingId }, 'POST')
+await call('/record', { sessionId: 'session-health' }, 'POST')
 
 // 误点停止之后：同一场会议继续写，音频追加在原来那段后面，而不是另开一个空会议。
 const resumeStart = await call('/start', { sessionId: 'session-resume' }, 'POST')
