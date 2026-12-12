@@ -565,7 +565,8 @@ Set-Location <repo>
   发言人库清空、技能文本与面板隔离的静态守卫），220 → 245；复现台四个场景
   （顺利路径、麦克风失败、页面刷新、录音时切换对话）在修复前的代码上有 **9 项期望不成立**
   （三个场景都卡在「下一场开不起来」），修复后全部通过。手工清单见 `TESTING.md` 的 V 组。
-- 版本：`package.json` / `README` / `CHANGELOG` 同步到 `0.1.0-preview.8`，尚未发布。
+- 版本：`package.json` / `README` / `CHANGELOG` 同步到 `0.1.0-preview.8`，当时尚未发布
+  （后于 2026-12-11 发布到 npm，`preview` 与 `latest` 均指向它）。
 
 ## 10. preview.9：录音故障的静默失败（用户反馈后）
 
@@ -642,4 +643,4 @@ Set-Location <repo>
 ### 10.5 版本状态
 
 `package.json` / `README` / `CHANGELOG` 同步到 `0.1.0-preview.9`，**尚未提交、打标签或发布**；
-上一个已发布版本仍是 `0.1.0-preview.7`（`0.1.0-preview.8` 也未发布）。
+上一个已发布版本是 `0.1.0-preview.8`（2026-12-11 发布，`preview` 与 `latest` 都指向它）。

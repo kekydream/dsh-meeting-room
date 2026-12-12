@@ -1,8 +1,8 @@
 # 发布清单（npm 与社区目录）
 
 本文件是**发布前照着做**的清单：先把包装到 npm，再把条目提交到社区插件目录。
-当前包版本见 `package.json`（`0.1.0-preview.9`，**尚未发布**；上一个已发布的是 `0.1.0-preview.7`，
-`0.1.0-preview.8` 同样只存在于工作目录）。
+当前包版本见 `package.json`（`0.1.0-preview.9`，**尚未发布**；上一个已发布的是 `0.1.0-preview.8`，
+2026-12-11 发布，`preview` 与 `latest` 两个 dist-tag 都指向它）。
 
 ## 一、发布到 npm
 
@@ -39,6 +39,15 @@ npm publish --tag preview
 > 本机默认 registry 是 npmmirror（只读镜像，发不上去）。发布必须显式指定：
 > `npm publish --registry=https://registry.npmjs.org --tag preview`，
 > 否则会报权限/404 之类的误导性错误。
+
+### 已发布状态（2026-12-11 实测：0.1.0-preview.8）
+
+| 项 | 结果 |
+| --- | --- |
+| 包 | `dsh-meeting-room@0.1.0-preview.8`，发布时间 2026-12-11T03:59:48Z（`npm view dsh-meeting-room time`） |
+| dist-tags | `preview` 与 `latest` **都**指向 `0.1.0-preview.8`（`npm view dsh-meeting-room dist-tags`） |
+| 包体积 | 38 个文件 / 1,139,608 字节解包；`shasum 2a06a576cda67469e2fde079d84fa18d03d71523` |
+| npmmirror | 已同步（`registry.npmmirror.com/dsh-meeting-room/latest` = 0.1.0-preview.8） |
 
 ### 已发布状态（2026-10-23 实测：0.1.0-preview.7）
 
