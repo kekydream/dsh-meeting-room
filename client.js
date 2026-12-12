@@ -94,8 +94,76 @@ window.__ModuleLoader__.load({
     const MAX_CHUNK_SECONDS = 12
 
     /**
-     * Adopt the cue settings the host reports. The capture loop reads CUES on every block, so
-     * this takes effect on the next block rather than on the next meeting.
+     * Capture-health screening: the worst failure this plugin can have is a meeting that
+     * records nothing while it looks like it is recording. The microphone is dead, the rec
+     * light is on, the clock counts up, and the transcript stays empty until the meeting is
+     * over. Nothing about that failure is visible from the meeting's own state, so the input
+     * itself is judged: how loud the samples actually were, and whether any of them came back
+     * as text.
+     *
+     * The input is judged one window at a time. A whole meeting's totals cannot answer "is it
+     * recording NOW?": one loud pop when the microphone opens made the meeting look alive for
+     * the rest of its length, however dead the device was afterwards. Each window stands alone,
+     * so a device that stops delivering sound halfway through a meeting is caught one window
+     * later, and a meeting that has not started yet is asked about once and then left in peace
+     * until the person answers or the quiet reminder is clicked.
+     *
+     * How long a window lasts is a setting, not a constant of nature: the first check comes
+     * sooner (nothing has been proven yet, and a meeting that started with a dead microphone
+     * should hear about it quickly), later ones a little more slowly (a meeting in progress has
+     * quiet stretches that mean nothing). Both are changed under Meeting management → Settings
+     * and reach the capture loop through `applyCueSettings`.
+     */
+    const CAPTURE_HEALTH = {
+      /** Length of the first window, which starts when capture does. A setting; this is the default. */
+      firstWindowMs: 10 * 1000,
+      /** Length of every later window. A setting; this is the default. */
+      windowMs: 20 * 1000,
+      /** How often the watchdog looks at the input. */
+      tickMs: 1000,
+      /** A capture that stops delivering samples is broken at once, not after a window. */
+      stallMs: 20 * 1000,
+      /** Peak amplitude under which the channel is dead rather than quiet (0 = digital zero). */
+      deadPeak: 0.005,
+      /** Speech-level audio one window must hold for the input to count as working. */
+      minVoiceMs: 300,
+      /** Empty recogniser answers in one window before "audio arrives but no text does" is reported. */
+      minEmptyCues: 2,
+      /** Consecutive failed recognition requests that become a visible error. */
+      maxFailures: 3,
+      /** How long one answer ("not started yet" / "keep recording") quiets the same reason. */
+      snoozeMs: 10 * 60 * 1000,
+      /** How often the live input meter is refreshed. */
+      meterMs: 250,
+    }
+
+    /**
+     * Why a capture is in trouble. The panel turns each reason into the same opening question
+     * ("has this meeting started?") plus a reason-specific line, so a silent microphone and a
+     * broken recogniser are told apart instead of sharing one vague warning.
+     */
+    const HEALTH_KEYS = {
+      noBlocks: 'healthNoBlocks',
+      stall: 'healthStall',
+      micLost: 'healthMicLost',
+      suspended: 'healthSuspended',
+      dead: 'healthDead',
+      noVoice: 'healthNoVoice',
+      noText: 'healthNoText',
+      recognizerFailed: 'healthRecognizerFailed',
+    }
+
+    /**
+     * The reasons decided at the end of a window, as opposed to the ones the watchdog sees the
+     * moment they happen (a device that went away, a pipeline that stopped delivering). They
+     * are the ones a later window can retire, and the only ones "keep waiting" makes sense for.
+     */
+    const WINDOW_REASONS = ['dead', 'noVoice', 'noText']
+
+    /**
+     * Adopt the recording settings the host reports. The capture loop reads CUES on every block
+     * and the watchdog reads CAPTURE_HEALTH on every tick, so both take effect at once rather
+     * than at the next meeting.
      * @param stored - the transcript settings from the host.
      */
     function applyCueSettings(stored) {
@@ -111,6 +179,11 @@ window.__ModuleLoader__.load({
       }
       // Order matters: a minimum above the maximum would make every cue the maximum.
       if (CUES.minSeconds > CUES.maxSeconds) CUES.maxSeconds = CUES.minSeconds
+      // The capture-check timing lives in the same settings: seconds there, milliseconds here.
+      const first = Number(stored.captureFirstSeconds)
+      if (Number.isFinite(first) && first > 0) CAPTURE_HEALTH.firstWindowMs = first * 1000
+      const window = Number(stored.captureWindowSeconds)
+      if (Number.isFinite(window) && window > 0) CAPTURE_HEALTH.windowMs = window * 1000
     }
 
     /** Block RMS under which the microphone hears room noise rather than speech. */
@@ -463,6 +536,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       transcriptSilenceHold: '停顿多久算说完（秒）',
       transcriptSilenceRms: '静音判定阈值',
       transcriptCueHint: '录音在浏览器里切段：停顿超过「停顿多久算说完」就结束一段，最短一段之内的停顿不算切点。最长一段越小，文字上屏越快、请求越多；越大则相反。识别出的长句会按标点拆成「每行最多多少字」的行，语速快时特别有用。',
+      captureCheckTitle: '录音检测',
+      captureFirst: '首次检测（秒）',
+      captureWindow: '会议过程中检测（秒）',
+      captureCheckHint: '开始录音后，隔「首次检测」那么久做第一次检查，之后每隔「会议过程中检测」检查一次。每次只看最近这一段时间：没有收到有效声音，或者有声音却识别不出文字，面板就会问「这场会议是否已经开始了」，已开始则给出麦克风排查清单。数字越小提醒越快，但会议还没开始时也更容易被问到。范围 1–300 秒。',
       transcriptRules: '启用的规整规则',
       transcriptSave: '保存实录设置',
       speakerThreshold: '聚类的严格程度',
@@ -546,7 +623,7 @@ registerProcessor('meeting-capture', MeetingCapture)
       tabTerms: '会议术语',
       notesToggle: '手写笔记',
       helpToggle: '使用说明',
-      helpBody: '【开始与命名】\n· 点「开始记录」先弹出「这场会议叫什么？」：填会议名称、选我的角色（主持人／参会人／旁听三个按钮，或在右侧「其他角色」里自己写）、选会议类型（通用／晨会／复盘会／例会／总结会）。选类型会**自动把标题填成「类型 · 今天日期」**，也可以自己改；不想命名就点「留空并开始（稍后自动命名）」：标题可以留空，开始后头 5 分钟的内容会自动起一个标题，之后仍可在面板里改。\n· 一个会话对应一场会议；分支出来的会话各自独立，子代理与团队共享同一场会议。\n· 语音识别与声纹模型按需下载，面板会显示进度；点开始后若模型未就绪，会先准备再自动开录。\n\n【录制】\n· 「开始记录／停止」控制整场；「暂停／继续」用于中场休息，暂停期间不采集、时间轴保持连续，暂停超过 10 分钟会提醒一次（不会自动停止）。\n· 状态行显示已录时长与当前发言人；所有按钮都在面板最上面这一排。\n\n【会议实录】\n· 自动跟随最新发言；你往上滚就自动取消跟随，并出现「回到最新」可以一键跳回。\n· 勾选多条实录 → 「合并为任务」：几句话讲的一件事合成一个任务草稿。\n· 点某条实录跳到那句录音播放；每条右侧「转为任务」把这一句变成任务。\n· 「更多」里可复制 SRT、复制纯文本、复制给模型订正的请求。\n\n【会议纪要】\n· 「生成纪要」出 Markdown，「导出 Word」出 .docx；两者都会弹出浏览器的下载保存对话框，纪要同时留在会议里可随时打开。\n· 「更多 → 会议术语」：每行一条，写成「错词=正确词」可在转写里自动替换，只写词则作为热词；边打字边保存。\n\n【要点与任务】\n· 两个页签都能直接增、改、删；任务是草稿，勾选后才算确认；任务可填负责人、时限、优先级。负责人与发言人姓名都从「会议管理 → 人员」的名册（含从钉钉同步过来的人）里取候选。\n· 想让模型来写，就在对话里说一句，例如「读一下本场会议实录，把要点和任务写进会议」——Agent 会用 meeting_write 落库。\n· 工作安排页签的「一键同步到钉钉/企业微信」按「会议管理 → 设置」里选的推送方式（群机器人／工作通知／两者）把**已确认**的任务发出去；没有配置目标时会告诉你原因；每条工作安排右侧还有「发送这条」，可以只发其中一条。\n\n【发言人】\n· 每个声纹标签直接填姓名：可以自己输入，也可以从名册下拉里选（输入即过滤）。\n· 「重新识别发言人」会从录音重新判断，用于识别当时模型还没就绪、或长会议只补标了后段的情况；结束录音时的补标默认已覆盖整场实录（可在「会议管理 → 设置」里改回按上限补）。\n· 给某个声音填上真实姓名，它会被记进声纹库（只存向量、不存音频）；别的会议再听到这个人，会给出「听起来像 X」的建议，**要你点「采用」才会写入**。阈值（人多/默认/人少）与声纹库的忘记/清空也在「设置」页。\n\n【评分（月度总结会）】\n· 只有类型是「总结会」时才出现评分页签：可从本月统计预填完成率，再逐人打分（课时／完成率／工作质量／学习参与）、写亮点与待改进、附依据。\n· 可导出 CSV 与 Excel；分数在人工确认前是草稿。\n\n【手写笔记】\n· 手写板：笔／橡皮／撤销／清空；轻点自动发现的一个字即可选中，长按约 0.6 秒可直接开始圈选。\n· 「识别为文字」用本机模型离线识别（约 43 毫秒一行），识别后可「转为任务」；「保存为图片」把整页存进会议记录。\n· 不录音也能写笔记、识别与转任务，第一次写入会自动建好这场会议。\n\n【打开会议与历史会议】\n· 动作行的「打开会议」是一个带搜索的下拉：按名称／日期／类型／实录关键词即时过滤，滚动到底自动加载更多，点名称或整行即可打开。\n· 查看历史会议时内容只读（历史内容不会被改动），可「打开原会话」或「返回本会话」；其中工作安排的「已确认」勾选是允许的 —— 那是发送它的前提，且只会写入该场会议。\n· 切换前若当前会议有内容：3 秒倒计时后自动保存再打开，也可选「立即保存并打开」或「不保存并打开」。\n\n【保存为文件 · 导入 · 关于】\n· 「更多 → 保存为文件」把这场会议打成**一个 zip 工程包**：会议记录、录音、以及纪要/图片等产出都在里面；右下角会显示进度提示（打包中 → 百分比 → 已保存到文件）。\n· 「会议管理 → 记录 → 导入会议」选择这样的 zip，就能把它导入本机（导入为新会议，不覆盖已有记录、不挂在任何会话上，重名文件自动改名），因此可以把一场会议带到另一台 DSH 上打开。\n· 「更多 → 关于」显示本机实际安装的**版本号**、作者与邮箱；发现 bug 或想提改进意见，点「发邮件」直接写给我，附上版本号与操作步骤即可。\n\n【会议管理（左侧栏）】\n· 记录：一场会议一条，显示时间、名称、类型与各项条数、摘要；「刷新」重新读取，「导入会议」导入工程包；点名称可在下方回看实录与播放。\n· 设置：群机器人 Webhook、钉钉应用（appKey／appSecret／agentId）与推送方式 —— 工作安排的「一键同步」就按这里的选择发送。\n· 人员：共享名单（姓名／手机／用户 ID），可手工维护，也可从钉钉通讯录同步部门；这份名单同时是任务负责人与发言人姓名的候选来源。\n· 术语：与「更多 → 会议术语」同一份内容。\n· 模型：识别用哪个模型在这里选 —— 内置的声纹与手写模型、以及从本地文件导入的更强模型；装好并通过大小与 sha256 校验才能启用，启用后只影响之后的识别。\n\n【数据都在本机】\n· 录音、实录、要点、任务、纪要、评分与笔记都保存在本机（$DSH_HOME/meeting-room），不上传云端；空会议不会落盘；历史文件不会被自动删除。',
+      helpBody: '【开始与命名】\n· 点「开始记录」先弹出「这场会议叫什么？」：填会议名称、选我的角色（主持人／参会人／旁听三个按钮，或在右侧「其他角色」里自己写）、选会议类型（通用／晨会／复盘会／例会／总结会）。选类型会**自动把标题填成「类型 · 今天日期」**，也可以自己改；不想命名就点「留空并开始（稍后自动命名）」：标题可以留空，开始后头 5 分钟的内容会自动起一个标题，之后仍可在面板里改。\n· 一个会话对应一场会议；分支出来的会话各自独立，子代理与团队共享同一场会议。\n· 语音识别与声纹模型按需下载，面板会显示进度；点开始后若模型未就绪，会先准备再自动开录。\n\n【录制】\n· 「开始记录／停止」控制整场；「暂停／继续」用于中场休息，暂停期间不采集、时间轴保持连续，暂停超过 10 分钟会提醒一次（不会自动停止）。\n· 状态行显示已录时长与当前发言人；所有按钮都在面板最上面这一排。\n· 状态行右边是**实时输入电平**：说话时应有明显起伏，长时间不动就说明没有收到声音。录音开始后默认 10 秒做第一次检测、之后每 20 秒一次（两个时间都可在「会议管理 → 设置 → 实录设置」里改）。一段时间内没有有效音频、或识别不到文字时，面板会弹出一张提示卡问「这场会议是否已经开始了」：还没开始就先继续录，状态行保留一行可点击的提醒；已经开始就给出麦克风排查清单，并可点「重新获取麦克风」在不重开会议的情况下换设备重采。录音在别的对话里进行时，标题栏的「会议记录」按钮会变成红色的「⚠ 录音异常」，点它就回到那场会议。\n\n【会议实录】\n· 自动跟随最新发言；你往上滚就自动取消跟随，并出现「回到最新」可以一键跳回。\n· 勾选多条实录 → 「合并为任务」：几句话讲的一件事合成一个任务草稿。\n· 点某条实录跳到那句录音播放；每条右侧「转为任务」把这一句变成任务。\n· 「更多」里可复制 SRT、复制纯文本、复制给模型订正的请求。\n\n【会议纪要】\n· 「生成纪要」出 Markdown，「导出 Word」出 .docx；两者都会弹出浏览器的下载保存对话框，纪要同时留在会议里可随时打开。\n· 「更多 → 会议术语」：每行一条，写成「错词=正确词」可在转写里自动替换，只写词则作为热词；边打字边保存。\n\n【要点与任务】\n· 两个页签都能直接增、改、删；任务是草稿，勾选后才算确认；任务可填负责人、时限、优先级。负责人与发言人姓名都从「会议管理 → 人员」的名册（含从钉钉同步过来的人）里取候选。\n· 想让模型来写，就在对话里说一句，例如「读一下本场会议实录，把要点和任务写进会议」——Agent 会用 meeting_write 落库。\n· 工作安排页签的「一键同步到钉钉/企业微信」按「会议管理 → 设置」里选的推送方式（群机器人／工作通知／两者）把**已确认**的任务发出去；没有配置目标时会告诉你原因；每条工作安排右侧还有「发送这条」，可以只发其中一条。\n\n【发言人】\n· 每个声纹标签直接填姓名：可以自己输入，也可以从名册下拉里选（输入即过滤）。\n· 「重新识别发言人」会从录音重新判断，用于识别当时模型还没就绪、或长会议只补标了后段的情况；结束录音时的补标默认已覆盖整场实录（可在「会议管理 → 设置」里改回按上限补）。\n· 给某个声音填上真实姓名，它会被记进声纹库（只存向量、不存音频）；别的会议再听到这个人，会给出「听起来像 X」的建议，**要你点「采用」才会写入**。阈值（人多/默认/人少）与声纹库的忘记/清空也在「设置」页。\n\n【评分（月度总结会）】\n· 只有类型是「总结会」时才出现评分页签：可从本月统计预填完成率，再逐人打分（课时／完成率／工作质量／学习参与）、写亮点与待改进、附依据。\n· 可导出 CSV 与 Excel；分数在人工确认前是草稿。\n\n【手写笔记】\n· 手写板：笔／橡皮／撤销／清空；轻点自动发现的一个字即可选中，长按约 0.6 秒可直接开始圈选。\n· 「识别为文字」用本机模型离线识别（约 43 毫秒一行），识别后可「转为任务」；「保存为图片」把整页存进会议记录。\n· 不录音也能写笔记、识别与转任务，第一次写入会自动建好这场会议。\n\n【打开会议与历史会议】\n· 动作行的「打开会议」是一个带搜索的下拉：按名称／日期／类型／实录关键词即时过滤，滚动到底自动加载更多，点名称或整行即可打开。\n· 查看历史会议时内容只读（历史内容不会被改动），可「打开原会话」或「返回本会话」；其中工作安排的「已确认」勾选是允许的 —— 那是发送它的前提，且只会写入该场会议。\n· 切换前若当前会议有内容：3 秒倒计时后自动保存再打开，也可选「立即保存并打开」或「不保存并打开」。\n\n【保存为文件 · 导入 · 关于】\n· 「更多 → 保存为文件」把这场会议打成**一个 zip 工程包**：会议记录、录音、以及纪要/图片等产出都在里面；右下角会显示进度提示（打包中 → 百分比 → 已保存到文件）。\n· 「会议管理 → 记录 → 导入会议」选择这样的 zip，就能把它导入本机（导入为新会议，不覆盖已有记录、不挂在任何会话上，重名文件自动改名），因此可以把一场会议带到另一台 DSH 上打开。\n· 「更多 → 关于」显示本机实际安装的**版本号**、作者与邮箱；发现 bug 或想提改进意见，点「发邮件」直接写给我，附上版本号与操作步骤即可。\n\n【会议管理（左侧栏）】\n· 记录：一场会议一条，显示时间、名称、类型与各项条数、摘要；「刷新」重新读取，「导入会议」导入工程包；点名称可在下方回看实录与播放。\n· 设置：群机器人 Webhook、钉钉应用（appKey／appSecret／agentId）与推送方式 —— 工作安排的「一键同步」就按这里的选择发送。\n· 人员：共享名单（姓名／手机／用户 ID），可手工维护，也可从钉钉通讯录同步部门；这份名单同时是任务负责人与发言人姓名的候选来源。\n· 术语：与「更多 → 会议术语」同一份内容。\n· 模型：识别用哪个模型在这里选 —— 内置的声纹与手写模型、以及从本地文件导入的更强模型；装好并通过大小与 sha256 校验才能启用，启用后只影响之后的识别。\n\n【数据都在本机】\n· 录音、实录、要点、任务、纪要、评分与笔记都保存在本机（$DSH_HOME/meeting-room），不上传云端；空会议不会落盘；历史文件不会被自动删除。',
       inkNote: '笔记文字',
       documents: '会议文档',
       openDocument: '查看',
@@ -577,6 +654,33 @@ registerProcessor('meeting-capture', MeetingCapture)
       prepareInPanel: '下载本地模型',
       preparingInPanel: '正在准备…',
       preparedInPanel: '模型已就绪',
+      healthTitle: '录音采集异常',
+      healthAsk: '这场会议是否已经开始了？还没开始就先继续等待；已经开始的话，请按排查清单看一眼麦克风。',
+      healthStarted: '已经开始，帮我排查',
+      healthNotYet: '还没开始，继续等',
+      healthChecklist: '按顺序检查一遍，改完点「重新获取麦克风」，不用重开会议：\n1. 系统是不是静音了：Windows 右下角音量图标 →「声音设置」，输入设备选对、音量不是 0、没有被静音；\n2. Windows「设置 → 隐私和安全性 → 麦克风」里，允许桌面应用访问麦克风；\n3. 麦克风是否被别的软件占着（会议软件、录音软件、语音助手）；\n4. 拔插一次麦克风或耳机；蓝牙耳机确认已连接、没被切到通话静音；\n5. 设备上有硬件静音键或指示灯的，确认没被按掉；\n6. 换一个输入设备再试；仍不行就重启一次这台电脑。\n录音文件一直在保存，修好以后接着录就行，已经录下的部分不会丢。',
+      healthWaitAnother: '好，先继续录音，这一项 10 分钟内不再打断你。状态行会一直显示「尚未检测到…」，想排查时点它即可；之后如果一直没有声音或文字，会再提醒一次。',
+      healthQuietHint: '录音还在进行，但这一段时间没有检测到有效的声音或文字。点这里查看麦克风排查清单。',
+      healthElsewhere: '另一场会议正在录音，但采集异常',
+      healthGoThere: '去那场会议处理',
+      healthShort: '录音异常',
+      healthReacquire: '重新获取麦克风',
+      healthDismiss: '继续录音（我知道原因）',
+      healthReacquired: '已重新获取麦克风：输入设备已经换新，采集从零重新统计。',
+      healthReacquireDenied: '没有麦克风权限：请在系统设置里允许 DeepSeek Harness 使用麦克风，再点一次「重新获取麦克风」。',
+      healthReacquireFailed: '重新获取麦克风失败',
+      healthRecovered: '已恢复：又识别到文字了，采集正常。',
+      healthToast: '采集异常：录音可能没有有效声音或识别不到文字',
+      healthNoBlocks: '开始后一直没有收到音频数据：录音链路可能已经断开',
+      healthStall: '音频数据在录制中途中断：麦克风或页面可能已停止工作',
+      healthMicLost: '麦克风已断开，或被其他程序占用',
+      healthSuspended: '音频被系统挂起（睡眠、锁屏或切换设备）',
+      healthDead: '收到的音频几乎是绝对静音：麦克风被静音、选错设备或已经损坏',
+      healthNoVoice: '有音频，但一直没有达到人声强度：麦克风可能离得太远、增益过低',
+      healthNoText: '有音频，但识别不出任何文字：识别模型或输入源可能有问题',
+      healthRecognizerFailed: '语音识别连续失败：请检查识别模型',
+      meterHint: '实时输入电平：说话时应有明显起伏；长时间不动说明没有收到声音',
+      stopNoTranscript: '这场会议没有识别到任何文字：录音文件已经保存。请检查麦克风与识别模型；如果确实没人说话，可以忽略。',
     }
 
     const en = {
@@ -894,6 +998,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       transcriptSilenceHold: 'Pause that ends a cue (s)',
       transcriptSilenceRms: 'Silence threshold',
       transcriptCueHint: 'Cues are cut in the browser: a pause longer than the hold ends a cue, and no pause inside the shortest cue counts. A smaller maximum puts words on screen sooner at the cost of more requests; a larger one does the opposite.',
+      captureCheckTitle: 'Capture check',
+      captureFirst: 'First check (seconds)',
+      captureWindow: 'During the meeting (seconds)',
+      captureCheckHint: 'After recording starts, the input is first checked once the first interval has passed, then again after every interval of the second length. Each check looks only at that recent stretch: when no usable sound arrived, or sound arrived but no text came back, the panel asks "has this meeting already started?" and, once it has, offers the microphone checklist. Smaller numbers warn sooner but also ask sooner while the meeting has not begun. Range 1–300 seconds.',
       transcriptRules: 'Normalisation rules enabled',
       transcriptSave: 'Save transcript settings',
       speakerThreshold: 'How strictly voices are separated',
@@ -978,7 +1086,7 @@ registerProcessor('meeting-capture', MeetingCapture)
       tabTerms: 'Terms',
       notesToggle: 'Handwritten note',
       helpToggle: 'Help',
-      helpBody: '[Starting and naming]\n· Start recording opens "Name this meeting": the name, your role (host / attendee / observer buttons, or your own words under Other role) and the type (general / briefing / review / weekly / monthly). Choosing a type fills the title as "type · today" and you can still edit it; "Start with no name" leaves the title empty on purpose: the first five minutes name the meeting automatically, and it can still be renamed in the panel.\n· One conversation owns one meeting; forks get their own, and subagents share the conversation\'s meeting.\n· Speech and speaker models download on demand with progress in the panel; a Start before they are ready prepares them and then records automatically.\n\n[Recording]\n· Start/Stop runs the meeting; Pause/Resume covers a break — nothing is captured while paused and the timeline stays continuous, with one reminder after 10 minutes (never an automatic stop).\n· The status line shows elapsed time and who is speaking. Every control lives in the top row of the panel.\n\n[Transcript]\n· It follows the newest cue; scrolling up turns following off and offers "Jump to newest".\n· Tick several cues and choose "Merge into task" to make one assignment out of them.\n· Clicking a cue plays from that sentence; "to task" on a row turns that one sentence into an assignment.\n· The More menu copies SRT, plain text, or a correction request for a model.\n\n[Minutes]\n· "Minutes" writes Markdown and "Export Word" writes .docx; both open the browser\'s save dialog, and the minutes also stay in the meeting for later.\n· More → Meeting terms: one per line, "wrong=right" is replaced in the transcript, a bare word becomes a hot word; edits save as you type.\n\n[Points and tasks]\n· Both tabs add, edit and delete directly. Tasks are drafts until ticked as confirmed, and carry an owner, a due time and a priority. Owners and speaker names are suggested from the roster on Meeting management → People, including the people synced from DingTalk.\n· To let the model write them, say so in the conversation ("read this meeting\'s transcript and write the points and tasks into the meeting") — the agent stores them with meeting_write.\n· "Send to DingTalk / WeCom" in the tasks tab sends the CONFIRMED assignments the way Meeting management → Settings chose (group robot, work notification, or both), and says why when nothing is configured. Each row also has "Send this one" for a single assignment.\n\n[Speakers]\n· Each voice label takes a name: type it, or pick from the roster dropdown (typing filters it).\n· "Identify speakers again" re-reads the recording — for a meeting whose model was not ready, or a long one the stop-time backfill only partly covered; the stop-time pass now covers every cue by default (changeable under Meeting management → Settings).\n· Naming a voice remembers it in the voice library (vectors only, never audio); another meeting suggests "sounds like X" for that person, and nothing is written until you press Use this name. The threshold presets and the library (forget / clear) live in Settings too.\n\n[Scores (monthly review)]\n· The score tab appears for a monthly meeting only: prefill completion from the month\'s tasks, then score each person (hours / completion / quality / learning), note what went well and what to improve, and record the evidence.\n· CSV and Excel export are available; rows stay drafts until a human confirms them.\n\n[Handwritten notes]\n· The pad has pen, eraser, undo and clear; tap a discovered character to select it, or long-press about 0.6 s to start a lasso.\n· "Recognise" runs the local offline model (about 43 ms a line) and can turn the text into a task; "Save as image" stores the page in the meeting.\n· Notes, recognition and tasks work without recording: the first write creates the meeting.\n\n[Opening meetings and history]\n· "Open meeting" in the action row is a searchable dropdown: filter by name, date, type or transcript words, scroll to load more, and click the name or the row to open it.\n· A past meeting opens read-only (history is never edited), with "Open its conversation" and "Back to this session"; ticking "confirmed" on an assignment is allowed there — it is the step sending needs, and it is written to that meeting.\n· If the current meeting has content, switching counts down three seconds and saves first; you may also save immediately or open without saving.\n\n[Save as file · Import · About]\n· More → Save as file packs this meeting into ONE zip project: the record, the recording, and the artifacts (minutes, images). A notice in the bottom-right corner tracks it (packaging → percentage → saved to file).\n· Meeting management → Records → Import meeting takes such a zip back in (as a NEW meeting: nothing is overwritten, it belongs to no conversation, and clashing file names are renamed), which is how a meeting travels to another DSH.\n· More → About shows the version actually installed here, the author and the address; use "Email" to report a problem or an idea, with the version and what you did.\n\n[Meeting management (left sidebar)]\n· Records: one row per meeting with its time, name, type, counts and a preview; "Refresh" re-reads the list and "Import meeting" brings in a package; click a name to review its transcript and recording below.\n· Settings: group-robot webhooks, the DingTalk application (appKey / appSecret / agentId) and how results are pushed — the tasks tab\'s one-click send follows this choice.\n· People: the shared roster (name / phone / user id), maintained by hand or synced from DingTalk departments; it is also where task owners and speaker names are suggested from.\n· Terms: the same list as More → Meeting terms.\n· Models: which model recognition runs on — the built-in speaker and handwriting models, plus any stronger model imported from a local file; a model must be installed and verified (size and sha256) before it can be chosen, and switching only affects later recognition.\n\n[Everything stays on this machine]\n· Recordings, transcripts, points, tasks, minutes, scores and notes live in $DSH_HOME/meeting-room and are never uploaded; an empty meeting is not written to disk, and history is never deleted automatically.',
+      helpBody: '[Starting and naming]\n· Start recording opens "Name this meeting": the name, your role (host / attendee / observer buttons, or your own words under Other role) and the type (general / briefing / review / weekly / monthly). Choosing a type fills the title as "type · today" and you can still edit it; "Start with no name" leaves the title empty on purpose: the first five minutes name the meeting automatically, and it can still be renamed in the panel.\n· One conversation owns one meeting; forks get their own, and subagents share the conversation\'s meeting.\n· Speech and speaker models download on demand with progress in the panel; a Start before they are ready prepares them and then records automatically.\n\n[Recording]\n· Start/Stop runs the meeting; Pause/Resume covers a break — nothing is captured while paused and the timeline stays continuous, with one reminder after 10 minutes (never an automatic stop).\n· The status line shows elapsed time and who is speaking, with a live input level beside it: it should move noticeably while someone speaks, and a flat bar means no sound is arriving. The input is first checked ten seconds after recording starts and then every twenty seconds (both adjustable under Meeting management → Settings); a stretch with no usable audio or no text at all makes the panel ask "has this meeting already started?" — not yet keeps recording with a clickable reminder in the status line, already started brings up the microphone checklist and a "get the microphone again" button that swaps the device without restarting the meeting. While the meeting records in another conversation, the header\'s "Meeting notes" button turns into a red "Capture problem" that takes you back to it.\n\n[Transcript]\n· It follows the newest cue; scrolling up turns following off and offers "Jump to newest".\n· Tick several cues and choose "Merge into task" to make one assignment out of them.\n· Clicking a cue plays from that sentence; "to task" on a row turns that one sentence into an assignment.\n· The More menu copies SRT, plain text, or a correction request for a model.\n\n[Minutes]\n· "Minutes" writes Markdown and "Export Word" writes .docx; both open the browser\'s save dialog, and the minutes also stay in the meeting for later.\n· More → Meeting terms: one per line, "wrong=right" is replaced in the transcript, a bare word becomes a hot word; edits save as you type.\n\n[Points and tasks]\n· Both tabs add, edit and delete directly. Tasks are drafts until ticked as confirmed, and carry an owner, a due time and a priority. Owners and speaker names are suggested from the roster on Meeting management → People, including the people synced from DingTalk.\n· To let the model write them, say so in the conversation ("read this meeting\'s transcript and write the points and tasks into the meeting") — the agent stores them with meeting_write.\n· "Send to DingTalk / WeCom" in the tasks tab sends the CONFIRMED assignments the way Meeting management → Settings chose (group robot, work notification, or both), and says why when nothing is configured. Each row also has "Send this one" for a single assignment.\n\n[Speakers]\n· Each voice label takes a name: type it, or pick from the roster dropdown (typing filters it).\n· "Identify speakers again" re-reads the recording — for a meeting whose model was not ready, or a long one the stop-time backfill only partly covered; the stop-time pass now covers every cue by default (changeable under Meeting management → Settings).\n· Naming a voice remembers it in the voice library (vectors only, never audio); another meeting suggests "sounds like X" for that person, and nothing is written until you press Use this name. The threshold presets and the library (forget / clear) live in Settings too.\n\n[Scores (monthly review)]\n· The score tab appears for a monthly meeting only: prefill completion from the month\'s tasks, then score each person (hours / completion / quality / learning), note what went well and what to improve, and record the evidence.\n· CSV and Excel export are available; rows stay drafts until a human confirms them.\n\n[Handwritten notes]\n· The pad has pen, eraser, undo and clear; tap a discovered character to select it, or long-press about 0.6 s to start a lasso.\n· "Recognise" runs the local offline model (about 43 ms a line) and can turn the text into a task; "Save as image" stores the page in the meeting.\n· Notes, recognition and tasks work without recording: the first write creates the meeting.\n\n[Opening meetings and history]\n· "Open meeting" in the action row is a searchable dropdown: filter by name, date, type or transcript words, scroll to load more, and click the name or the row to open it.\n· A past meeting opens read-only (history is never edited), with "Open its conversation" and "Back to this session"; ticking "confirmed" on an assignment is allowed there — it is the step sending needs, and it is written to that meeting.\n· If the current meeting has content, switching counts down three seconds and saves first; you may also save immediately or open without saving.\n\n[Save as file · Import · About]\n· More → Save as file packs this meeting into ONE zip project: the record, the recording, and the artifacts (minutes, images). A notice in the bottom-right corner tracks it (packaging → percentage → saved to file).\n· Meeting management → Records → Import meeting takes such a zip back in (as a NEW meeting: nothing is overwritten, it belongs to no conversation, and clashing file names are renamed), which is how a meeting travels to another DSH.\n· More → About shows the version actually installed here, the author and the address; use "Email" to report a problem or an idea, with the version and what you did.\n\n[Meeting management (left sidebar)]\n· Records: one row per meeting with its time, name, type, counts and a preview; "Refresh" re-reads the list and "Import meeting" brings in a package; click a name to review its transcript and recording below.\n· Settings: group-robot webhooks, the DingTalk application (appKey / appSecret / agentId) and how results are pushed — the tasks tab\'s one-click send follows this choice.\n· People: the shared roster (name / phone / user id), maintained by hand or synced from DingTalk departments; it is also where task owners and speaker names are suggested from.\n· Terms: the same list as More → Meeting terms.\n· Models: which model recognition runs on — the built-in speaker and handwriting models, plus any stronger model imported from a local file; a model must be installed and verified (size and sha256) before it can be chosen, and switching only affects later recognition.\n\n[Everything stays on this machine]\n· Recordings, transcripts, points, tasks, minutes, scores and notes live in $DSH_HOME/meeting-room and are never uploaded; an empty meeting is not written to disk, and history is never deleted automatically.',
       inkNote: 'Note text',
       documents: 'Meeting documents',
       openDocument: 'Open',
@@ -1009,6 +1117,33 @@ registerProcessor('meeting-capture', MeetingCapture)
       prepareInPanel: 'Download local models',
       preparingInPanel: 'Preparing\u2026',
       preparedInPanel: 'Models ready',
+      healthTitle: 'The microphone is not delivering',
+      healthAsk: 'Has this meeting already started? If not, waiting is enough; if it has, run through the microphone checklist.',
+      healthStarted: 'It has started — check it',
+      healthNotYet: 'Not yet — keep waiting',
+      healthChecklist: 'Work through these in order, then press "Get the microphone again" (no need to restart the meeting):\n1. Is the system muted? Windows volume icon → Sound settings: the right input device, volume not 0, not muted;\n2. Windows Settings → Privacy & security → Microphone: let desktop apps use the microphone;\n3. Is another application holding the microphone (a meeting app, a recorder, a voice assistant)?\n4. Unplug and replug the microphone or headset; for Bluetooth, confirm it is connected and not on a call-mute;\n5. Check a hardware mute key or mute light on the device;\n6. Try another input device; if nothing works, restart this computer.\nThe recording file keeps being written, so nothing recorded so far is lost — carry on once it is fixed.',
+      healthWaitAnother: 'Fine — recording continues, and this will not interrupt you for 10 minutes. The status line keeps saying that nothing was detected; click it for the checklist, and you will be asked again if no sound or text ever comes.',
+      healthQuietHint: 'Recording is running, but no usable sound or text was detected in this stretch. Click for the microphone checklist.',
+      healthElsewhere: 'A meeting in another conversation is recording, but its capture is failing',
+      healthGoThere: 'Go to that meeting',
+      healthShort: 'Capture problem',
+      healthReacquire: 'Get the microphone again',
+      healthDismiss: 'Keep recording (I know why)',
+      healthReacquired: 'Microphone re-acquired: the input device is new and its counters start from zero.',
+      healthReacquireDenied: 'No microphone permission: allow DeepSeek Harness to use the microphone in system settings, then try again.',
+      healthReacquireFailed: 'Could not re-acquire the microphone',
+      healthRecovered: 'Recovered: text is coming in again.',
+      healthToast: 'Capture problem: the recording may have no usable sound or no text',
+      healthNoBlocks: 'No audio data at all since the recording started: the capture path may be broken',
+      healthStall: 'Audio stopped arriving mid-recording: the microphone or the page stopped working',
+      healthMicLost: 'The microphone was disconnected or taken by another application',
+      healthSuspended: 'Audio was suspended by the system (sleep, lock screen or a device switch)',
+      healthDead: 'The audio received is almost pure silence: the microphone is muted, the wrong device, or broken',
+      healthNoVoice: 'Audio arrives but never reaches speech level: the microphone may be too far away or its gain too low',
+      healthNoText: 'Audio arrives but no text comes back: the recogniser or the input source may be at fault',
+      healthRecognizerFailed: 'Speech recognition keeps failing: check the recognition model',
+      meterHint: 'Live input level: it should move noticeably while someone speaks; a flat bar means no sound is arriving',
+      stopNoTranscript: 'This meeting produced no text at all: the audio file was saved. Check the microphone and the recognition model; if nobody actually spoke, ignore this.',
     }
 
     const styles = {
@@ -1055,6 +1190,54 @@ registerProcessor('meeting-capture', MeetingCapture)
        * this one sits where the click happened, and tabular digits keep it from jittering.
        */
       finishLine: { margin: 0, fontSize: '12px', opacity: 0.85, lineHeight: 1.4, fontVariantNumeric: 'tabular-nums' },
+      /**
+       * The live input level. It is the cheapest possible answer to "is the microphone
+       * hearing anything?": a bar that is flat for ten seconds is a fault the person can see
+       * without waiting for a warning. Updated straight through the DOM, without a re-render.
+       */
+      meterTrack: {
+        width: '96px',
+        height: '6px',
+        borderRadius: '3px',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        overflow: 'hidden',
+        flex: '0 0 auto',
+      },
+      meterFill: {
+        display: 'block',
+        width: '0%',
+        height: '100%',
+        background: 'var(--dsw-alias-brand-primary)',
+        transition: 'width 120ms linear',
+      },
+      /**
+       * The capture-health card: the most important thing on screen while it shows, so it
+       * reads like a notice rather than a footnote — a bordered block with its own heading and
+       * the two answers the question has.
+       */
+      healthCard: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        padding: '8px 10px',
+        borderRadius: '8px',
+        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, transparent)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent)',
+      },
+      healthTitle: { fontSize: '12.5px', fontWeight: 600, lineHeight: 1.5 },
+      healthAsk: { margin: 0, fontSize: '12px', lineHeight: 1.6 },
+      healthList: { margin: 0, fontSize: '11.5px', lineHeight: 1.7, whiteSpace: 'pre-line', fontFamily: 'inherit' },
+      /**
+       * The quiet reminder in the status line: a warning the person already answered, kept in
+       * view without asking again. Red like the card, small like the status beside it.
+       */
+      quietLine: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', cursor: 'pointer', textDecoration: 'underline dotted' },
+      /**
+       * The header button while a recording anywhere is capturing nothing. The header is the one
+       * strip that is on screen whichever conversation the person is looking at, so the button
+       * reads as a warning there instead of waiting for the meeting panel to be opened.
+       */
+      headerAlert: { color: '#fff', background: 'var(--dsw-alias-state-error-primary)', fontWeight: 600 },
       label: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '2px' },
       /** A labelled field that stacks instead of sitting in one row (the summary block). */
       fieldBlock: { display: 'flex', flexDirection: 'column', gap: '4px' },
@@ -1191,6 +1374,12 @@ registerProcessor('meeting-capture', MeetingCapture)
       toasts: { position: 'fixed', right: '16px', bottom: '16px', zIndex: 4000, display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: 'min(420px, 80vw)' },
       toastCard: { padding: '8px 12px', borderRadius: '8px', fontSize: '12px', cursor: 'pointer', boxShadow: '0 8px 24px rgba(0,0,0,0.3)' },
       hubTitle: { margin: 0, fontSize: '18px', fontWeight: 600 },
+      /**
+       * The installed version, shown beside the plugin's name and in its tab chip. Deliberately
+       * quiet: it answers "which build is this?" without competing with the page's own title.
+       */
+      hubVersion: { marginLeft: '8px', fontSize: '11px', fontWeight: 400, opacity: 0.55, fontVariantNumeric: 'tabular-nums' },
+      tabVersion: { marginLeft: '6px', fontSize: '10px', fontWeight: 400, opacity: 0.6, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       /** A day/week/month heading above one group of records. */
       groupHead: { fontSize: '11px', fontWeight: 600, opacity: 0.7, padding: '6px 8px 2px', letterSpacing: '0.02em' },
       /** One meeting in the management page: fixed columns, so the rows line up. */
@@ -1786,6 +1975,103 @@ registerProcessor('meeting-capture', MeetingCapture)
     }
 
     /**
+     * Peak amplitude of one captured block — the cheapest evidence that a channel is alive.
+     *
+     * RMS tells speech from silence; the peak tells a quiet room from a dead or muted device.
+     * A working microphone in a silent room still peaks well above zero (its own noise floor),
+     * while a muted one, a zero-gain input or a device Windows suspended delivers exact zeros
+     * or something very close to them. That difference is what "no valid audio at all" means.
+     * @param block - Float samples of one worklet message.
+     * @returns the largest absolute sample value.
+     */
+    function blockPeak(block) {
+      let peak = 0
+      for (let i = 0; i < block.length; i++) {
+        const value = block[i] < 0 ? -block[i] : block[i]
+        if (value > peak) peak = value
+      }
+      return peak
+    }
+
+    /**
+     * The faults the watchdog sees the moment they happen, before any window has elapsed.
+     *
+     * The reasons are kept apart on purpose: a dead channel, a stalled pipeline, a suspended
+     * audio context, a device that went away and a recogniser that keeps failing need different
+     * advice. Collapsing them into one "no audio" warning would send people to check hardware
+     * that is working.
+     * @param active - Capture session; may be null.
+     * @param now - Current time, for tests.
+     * @returns null while nothing is broken right now, else `{ reason, urgent }`.
+     */
+    function captureIllness(active, now) {
+      if (active === null || active.life === undefined || active.stopping === true) return null
+      // A pause is a deliberate gap: nothing arriving is exactly what was asked for.
+      if (active.paused === true) return null
+      const life = active.life
+      // The device going away is not a judgement call: the track ends, or reports itself muted
+      // because another application took it or it was unplugged.
+      if (life.micLost === true) return { reason: 'micLost', urgent: true }
+      if (active.audio !== undefined && active.audio.state === 'suspended') return { reason: 'suspended', urgent: true }
+      // No sample has ever arrived: the worklet never ran, or the pipeline died silently.
+      if (life.blocks === 0) {
+        return now - active.healthSince > CAPTURE_HEALTH.stallMs ? { reason: 'noBlocks', urgent: true } : null
+      }
+      // Samples used to arrive and stopped: the page is alive, the capture is not.
+      if (now - life.lastBlockAt > CAPTURE_HEALTH.stallMs) return { reason: 'stall', urgent: true }
+      // A recogniser that keeps failing is already proven at any time.
+      if (life.failures >= CAPTURE_HEALTH.maxFailures) return { reason: 'recognizerFailed', urgent: true }
+      return null
+    }
+
+    /**
+     * Judge one finished window by what it actually delivered, not by what it should deliver.
+     *
+     * What the window holds is all that matters: a microphone that worked an hour ago says
+     * nothing about the last few seconds. Silence is read from the peak (a muted or dead
+     * device delivers next to nothing even when a quiet room would not), absence of speech
+     * from the speech-level time, and a broken recogniser from cues that came back without a
+     * word. One quiet stretch is not proof against a recogniser, so it takes two empty cues.
+     * @param life - The capture's counters, for a window that has fully elapsed.
+     * @returns null when the window looks healthy, else `{ reason, urgent }`.
+     */
+    function windowVerdict(life) {
+      // Blocks stopped part-way through the window (or never started): the stall check names it
+      // on its own schedule, but the window must not read as silence in the meantime.
+      if (life.windowBlocks === 0) return { reason: life.blocks === 0 ? 'noBlocks' : 'stall', urgent: true }
+      if (life.windowPeak < CAPTURE_HEALTH.deadPeak) return { reason: 'dead', urgent: true }
+      if (life.windowVoiceMs < CAPTURE_HEALTH.minVoiceMs) return { reason: 'noVoice', urgent: false }
+      if (life.windowCues >= CAPTURE_HEALTH.minEmptyCues && life.windowTextCues === 0) return { reason: 'noText', urgent: true }
+      return null
+    }
+
+    /**
+     * How long the window being judged must last: the first one of a capture is short, so a
+     * meeting that began with a dead microphone hears of it quickly; the rest are longer,
+     * because a meeting in progress has quiet stretches that mean nothing.
+     * @param life - The capture's counters.
+     * @returns the window length in milliseconds.
+     */
+    function windowLength(life) {
+      return life.windows === 0 ? CAPTURE_HEALTH.firstWindowMs : CAPTURE_HEALTH.windowMs
+    }
+
+    /**
+     * Start a fresh judgement window — at capture start, after each verdict, on resume and
+     * after the microphone was re-acquired.
+     * @param life - The capture's counters.
+     * @param now - When the window starts.
+     */
+    function startWindow(life, now) {
+      life.windowStart = now
+      life.windowBlocks = 0
+      life.windowPeak = 0
+      life.windowVoiceMs = 0
+      life.windowCues = 0
+      life.windowTextCues = 0
+    }
+
+    /**
      * Box-filter down to the target rate and quantize to little-endian PCM16.
      * @param samples - Captured float samples.
      * @param sourceRate - Sample rate of the capture context.
@@ -2109,6 +2395,58 @@ registerProcessor('meeting-capture', MeetingCapture)
       return value
     }
 
+    /**
+     * The version actually installed, as the host reports it.
+     *
+     * The client bundle carries no version of its own: `client.js` and the host half are loaded
+     * from whatever build is installed, and after an upgrade a stale page can be paired with a
+     * fresh host. So the number shown anywhere in the UI is read from `/version` — the same
+     * answer the About dialog gives — rather than duplicated in this file where it would drift
+     * from `package.json` on the first version bump.
+     *
+     * It is fetched once and shared: the menu row, the tab chip and the About dialog all read
+     * the same value, and a second caller joins the request already in flight.
+     */
+    const installedVersion = { text: '', request: null }
+
+    /**
+     * Read the installed version once.
+     * @returns the version text, or an empty string when the host could not answer.
+     */
+    function loadVersion() {
+      if (installedVersion.text !== '') return Promise.resolve(installedVersion.text)
+      if (installedVersion.request !== null) return installedVersion.request
+      installedVersion.request = get('/version')
+        .then((value) => {
+          if (value !== null && typeof value === 'object' && typeof value.version === 'string') {
+            installedVersion.text = value.version
+          }
+          return installedVersion.text
+        })
+        .catch(() => '')
+        .finally(() => { installedVersion.request = null })
+      return installedVersion.request
+    }
+
+    /**
+     * Version text for a component that must re-render when it arrives.
+     *
+     * The shell projects a slot label on every render, so a label thunk can read
+     * `installedVersion.text` directly; anything that renders its own node needs state, because
+     * nothing else would tell it the promise resolved.
+     * @returns the version, or an empty string while it is still unknown.
+     */
+    function useInstalledVersion() {
+      const [text, setText] = React.useState(installedVersion.text)
+      React.useEffect(() => {
+        if (installedVersion.text !== '') { setText(installedVersion.text); return undefined }
+        let live = true
+        void loadVersion().then((value) => { if (live && typeof value === 'string') setText(value) })
+        return () => { live = false }
+      }, [])
+      return text
+    }
+
     /** Priorities a task may carry, in the order the picker shows them. */
     const TASK_PRIORITY_VALUES = ['high', 'normal', 'low']
 
@@ -2297,6 +2635,17 @@ function periodBucketOf(startedAt, unit) {
       /** True while this start came from the agent's /record request, not a person's click. */
       autoStart: false,
       /**
+       * The live capture's health verdict, or null while the input works (see captureIllness).
+       * It lives here so the warning survives a switch to another conversation and back, and
+       * so the panel can draw it without reaching into the capture object.
+       */
+      health: null,
+      /**
+       * The DOM node the input meter paints into. The capture writes straight to it, so a
+       * level that moves four times a second never re-renders the panel.
+       */
+      levelHost: null,
+      /**
        * The session whose meeting the fields above describe — the conversation that is on
        * screen. A capture writes them only while its own conversation holds this seat; a
        * panel showing another conversation clears them and shows that conversation's meeting
@@ -2334,6 +2683,39 @@ function periodBucketOf(startedAt, unit) {
       }
     }
 
+    /**
+     * Publish a change in a capture's health to every mounted surface, not only to the panel
+     * of the conversation that is recording.
+     *
+     * A person who starts a meeting and then switches to another conversation was told nothing
+     * at all: the card lived in the recording's own panel, which was not on screen. So the
+     * verdict is always written to the capture (where any panel and the header button can read
+     * it) and every subscriber is asked to look again.
+     * @param active - Capture session.
+     * @param value - The new health verdict, or null when the input is working.
+     */
+    function publishHealth(active, value) {
+      active.health = value
+      setCaptureField(active, 'health', value)
+      recorder.emit()
+    }
+
+    /**
+     * Take down the sticky corner notice that belongs to a capture's standing warning.
+     * @param active - Capture session.
+     */
+    function closeHealthToast(active) {
+      const dismiss = active.healthToastDismiss
+      active.healthToastDismiss = null
+      if (active.healthToast === undefined || active.healthToast === null) return
+      try {
+        if (typeof dismiss === 'function') dismiss(active.healthToast)
+      } catch {
+        // The panel that showed it is gone; its notices went with it.
+      }
+      active.healthToast = null
+    }
+
     /** How often a capture reports in; the host keeps a recording live for far longer. */
     const CAPTURE_HEARTBEAT_MS = 3000
 
@@ -2348,12 +2730,17 @@ function periodBucketOf(startedAt, unit) {
      * the microphone permission prompt too.
      * @param meetingId - Meeting being captured.
      * @param onClosed - Called once the host answers that the recording is already closed.
+     * @param snapshot - Optional supplier of the capture's health counters; they ride along on
+     *   the heartbeat so the host can answer "is this recording actually capturing anything?"
+     *   from a chat tool, without the panel being on screen.
      * @returns the interval handle; the capture stops it when it releases the microphone.
      */
-    function keepCaptureAlive(meetingId, onClosed) {
+    function keepCaptureAlive(meetingId, onClosed, snapshot) {
       let closed = false
       const beat = () => {
-        void post('/alive', { meetingId }).catch((failure) => {
+        const health = typeof snapshot === 'function' ? snapshot() : null
+        const body = health === null || typeof health !== 'object' ? { meetingId } : { meetingId, health }
+        void post('/alive', body).catch((failure) => {
           if (closed || failure?.status !== 409) return
           closed = true
           clearInterval(timer)
@@ -2363,6 +2750,89 @@ function periodBucketOf(startedAt, unit) {
       const timer = setInterval(beat, CAPTURE_HEARTBEAT_MS)
       beat()
       return timer
+    }
+
+    /**
+     * What the live capture has delivered so far, as the few numbers the host needs.
+     *
+     * It is deliberately aggregate — a peak, a few counters, the current verdict — never audio
+     * and never text: this is a liveness report, not a second copy of the meeting.
+     * @param meetingId - Meeting the heartbeat belongs to.
+     * @returns the counters, or null when this page holds no capture for that meeting.
+     */
+    function captureSnapshot(meetingId) {
+      const active = recorder.active
+      if (active === null || active.meetingId !== meetingId || active.life === undefined) return null
+      const life = active.life
+      // The peak and speech time are the current window's, not the meeting's: what the host is
+      // asked is "is this recording capturing anything NOW?", and a pop from an hour ago must
+      // not answer for the last half minute.
+      return {
+        blocks: life.blocks,
+        peak: Math.round(life.windowPeak * 1000) / 1000,
+        voiceMs: Math.round(life.windowVoiceMs),
+        cues: life.windowCues,
+        textCues: life.windowTextCues,
+        failures: life.failures,
+        reason: active.health === null || active.health === undefined ? '' : active.health.reason,
+      }
+    }
+
+    /**
+     * Watch one microphone track for the two ways a device disappears while a page keeps
+     * recording: it ends (unplugged, or the OS took it) or it reports itself muted because
+     * another application grabbed it. Either way no sample arrives any more, and the meeting
+     * would otherwise keep counting up an empty transcript.
+     * @param active - Capture session.
+     * @param stream - The stream that was just opened.
+     */
+    function watchMicTrack(active, stream) {
+      const tracks = typeof stream?.getAudioTracks === 'function' ? stream.getAudioTracks() : []
+      for (const track of tracks) {
+        track.onended = () => { active.life.micLost = true }
+        track.onunmute = () => { active.life.micLost = false }
+        track.onmute = () => {
+          // A mute can be a moment long (a device switch, a driver hiccup): only a mute that
+          // holds for a few seconds counts as a lost device.
+          const since = Date.now()
+          setTimeout(() => {
+            if (active.stopping === true) return
+            if (track.muted === true && Date.now() - since >= 4000) active.life.micLost = true
+          }, 4500)
+        }
+      }
+    }
+
+    /**
+     * Start the input counters over — a new device, a new capture, a resumed recording.
+     *
+     * The first window starts here, which is what makes the first question "thirty seconds
+     * from now". Nothing carries over from the device or the stretch of meeting before.
+     * @param active - Capture session.
+     */
+    function resetCaptureHealth(active) {
+      const now = Date.now()
+      active.life = {
+        blocks: 0,
+        lastBlockAt: now,
+        failures: 0,
+        micLost: false,
+        // How many windows have been judged: none means the next one is the short first check.
+        windows: 0,
+        windowStart: 0,
+        windowBlocks: 0,
+        windowPeak: 0,
+        windowVoiceMs: 0,
+        windowCues: 0,
+        windowTextCues: 0,
+      }
+      startWindow(active.life, now)
+      active.healthSince = now
+      active.health = null
+      active.healthSuppressed = null
+      active.level = 0
+      closeHealthToast(active)
+      publishHealth(active, null)
     }
 
     /**
@@ -2432,6 +2902,18 @@ function periodBucketOf(startedAt, unit) {
       // A 'Start' click that an unprepared model blocked: once the enable/download chain
       // reports ready, recording begins automatically instead of asking for another click.
       const [pendingStart, setPendingStart] = React.useState(false)
+
+      // The recording settings — where a cue is cut, and how soon the capture is checked — live
+      // on the host. Read them whenever the panel mounts: they used to arrive only after a
+      // visit to the management page, so a fresh page judged the input on the default timings
+      // whatever the person had saved.
+      React.useEffect(() => {
+        let live = true
+        void get('/transcript')
+          .then((value) => { if (live) applyCueSettings(value.transcript) })
+          .catch(() => undefined)
+        return () => { live = false }
+      }, [])
 
       // Check transcription readiness on mount; follow any in-progress download.
       React.useEffect(() => {
@@ -2726,6 +3208,9 @@ function periodBucketOf(startedAt, unit) {
           recorder.startedAt = 0
           recorder.meetingId = ''
           recorder.audioName = ''
+          // Another conversation's capture warning is not this one's: its card is offered
+          // separately, named as belonging elsewhere (see `foreignCapture`).
+          recorder.health = null
         }
         recorder.emit()
         return () => { if (recorder.audience === sessionId) recorder.audience = '' }
@@ -3507,6 +3992,18 @@ function periodBucketOf(startedAt, unit) {
         setPaused(next)
         pausedAt.current = next ? Date.now() : 0
         pauseWarned.current = false
+        // Pause bookkeeping for the input watchdog: a break is not a dead microphone, so the
+        // resumed capture is judged from the moment it starts listening again.
+        if (next) {
+          active.pausedSince = Date.now()
+        } else {
+          active.pausedSince = 0
+          // Whatever was wrong before the break may have been fixed during it.
+          if (active.life !== undefined) {
+            startWindow(active.life, Date.now())
+            active.life.lastBlockAt = Date.now()
+          }
+        }
       }, [])
 
       // A long pause gets one reminder, so a forgotten pause is noticed without nagging.
@@ -3955,9 +4452,23 @@ function periodBucketOf(startedAt, unit) {
         const active = recorder.active
         if (active === null) return
         recorder.active = null
+        // Nothing of this capture may act after it is released: the watchdog timers are
+        // cleared below, and a late device callback checks this flag before writing.
+        active.stopping = true
+        active.health = null
+        closeHealthToast(active)
+        setCaptureField(active, 'health', null)
+        // A stopped meeting has no capture problem anywhere: the panels of other conversations
+        // and the header button must not keep showing the card of a recording that is over.
+        recorder.health = null
+        recorder.emit()
         // The host closes a recording whose capture stops reporting in, so the report must
         // stop exactly when the capture does — not while a stopped meeting still shows.
         clearInterval(active.heartbeat)
+        // The health watchdog and the meter belong to the capture: they must not outlive it,
+        // or a stopped meeting would keep asking about a microphone nobody holds.
+        clearInterval(active.watchdog)
+        clearInterval(active.meter)
         try {
           clearInterval(active.ticker)
           active.node.port.onmessage = null
@@ -3995,6 +4506,24 @@ function periodBucketOf(startedAt, unit) {
       }, [adopt, release, t])
 
       /**
+       * Retire a standing warning because the input proved itself again.
+       *
+       * Proof is positive — words came back — never "the last window did not look bad": a
+       * window can look fine because a noisy fan kept the level up while nobody can be heard,
+       * and a warning that comes and goes with the fan is worse than one that stays.
+       * @param active - Capture session.
+       */
+      const recoverCapture = React.useCallback((active) => {
+        const wasWarned = active.health !== null && active.health !== undefined
+        const wasQuiet = active.healthSuppressed !== null && active.healthSuppressed !== undefined
+        if (!wasWarned && !wasQuiet) return
+        active.healthSuppressed = null
+        closeHealthToast(active)
+        publishHealth(active, null)
+        if (wasWarned) setNote(t('healthRecovered'))
+      }, [t])
+
+      /**
        * Send the buffered audio as one cue and fold the reply into panel state.
        * One request runs at a time; audio keeps accumulating while a request is in flight.
        * @param active - Capture session.
@@ -4016,6 +4545,18 @@ function periodBucketOf(startedAt, unit) {
         setCaptureField(active, 'phase', 'transcribing')
         try {
           const reply = await post('/chunk', { meetingId: active.meetingId, pcm: base64(pcm) })
+          // Cue bookkeeping for the health watchdog: how many cues the recogniser was asked
+          // about in this window, and how many came back with words. Plenty of audio and no
+          // text at all is the "recording that records nothing" case, and the transcript
+          // cannot show it.
+          active.life.windowCues += 1
+          active.life.failures = 0
+          if (typeof reply.text === 'string' && reply.text.trim() !== '') {
+            active.life.windowTextCues += 1
+            // Words came back: the input is working again, so a standing warning retires
+            // instead of sitting there after the problem fixed itself.
+            recoverCapture(active)
+          }
           setCaptureField(active, 'segments', reply.segments)
           setCaptureField(active, 'seconds', reply.seconds)
           if (typeof reply.audioName === 'string') setCaptureField(active, 'audioName', reply.audioName)
@@ -4042,13 +4583,216 @@ function periodBucketOf(startedAt, unit) {
               setError(`${t('cloudStrictFailed')}: ${reply.cloud.message}`)
             }
           }
-        } catch (failure) { const msg = failure instanceof Error ? failure.message : String(failure); setError(msg); if (msg.indexOf('\u8bed\u97f3\u6a21\u578b\u5c1a\u672a\u4e0b\u8f7d') !== -1) setSpeech((c) => ({ ...c, ready: false }))
+        } catch (failure) {
+          const msg = failure instanceof Error ? failure.message : String(failure)
+          setError(msg)
+          if (msg.indexOf('\u8bed\u97f3\u6a21\u578b\u5c1a\u672a\u4e0b\u8f7d') !== -1) setSpeech((c) => ({ ...c, ready: false }))
+          if (failure?.status === 409) {
+            // The host closed this recording (stopped elsewhere, or the lease ran out): going
+            // on would capture into a file nobody writes, which is exactly the silent failure
+            // this watchdog exists for. Let go of the microphone and show the meeting stopped.
+            void endedRemotely(active.meetingId)
+            return
+          }
+          // One failed cue is retried by the next one; only a run of failures is a fault.
+          active.life.failures += 1
         } finally {
           active.inflight = false
           if (recorder.active === active) setCaptureField(active, 'phase', active.stopping ? 'transcribing' : 'recording')
           if (!active.stopping && shouldFlush(active)) void flush(active)
         }
+      }, [endedRemotely, recoverCapture, t])
+
+      /**
+       * Show one specific warning about a live capture, where the person can act on it.
+       *
+       * The card asks the only question that can tell the two situations apart: a meeting that
+       * has not begun yet (nothing is wrong, nobody is speaking) and a meeting that has begun
+       * while the microphone delivers nothing (hardware, permission or a muted device). One
+       * warning per reason, and a reason the person already answered stays quiet for a while.
+       * @param active - Capture session the verdict is about.
+       * @param verdict - `{ reason, urgent }` to show.
+       */
+      const raiseHealth = React.useCallback((active, verdict) => {
+        const suppressed = active.healthSuppressed
+        if (suppressed !== null && suppressed !== undefined && suppressed.reason === verdict.reason && Date.now() < suppressed.until) return
+        const current = active.health
+        if (current !== null && current !== undefined && current.reason === verdict.reason) return
+        const health = { reason: verdict.reason, urgent: verdict.urgent, stage: 'ask', at: Date.now() }
+        // The notice belongs to the warning it announced: a new reason gets a new notice, and
+        // the old one must not outlive the reason it named.
+        closeHealthToast(active)
+        publishHealth(active, health)
+        // The corner notice stays until the warning is answered. One that faded after a few
+        // seconds was the only sign outside the panel, and a person looking at another
+        // conversation never saw it.
+        active.healthToast = toast(`${t('healthToast')} · ${t(HEALTH_KEYS[verdict.reason] ?? 'healthDead')}`, { sticky: true })
+        active.healthToastDismiss = dismissToast
+      }, [dismissToast, t, toast])
+
+      /**
+       * Look at the live capture and raise a warning when its input is not working.
+       *
+       * Two kinds of problem are told apart. One is visible the moment it happens — the device
+       * went away, the audio context is suspended, no samples are arriving, the recogniser
+       * keeps failing — and is reported at once. The other needs time to be sure — silence,
+       * no speech, sound that never becomes text — and is decided only when a full window has
+       * elapsed, from what that window alone holds.
+       * @param active - Capture session to judge.
+       */
+      const runWatchdog = React.useCallback((active) => {
+        if (recorder.active !== active || active.stopping === true) return
+        const now = Date.now()
+        const fault = captureIllness(active, now)
+        if (fault !== null) {
+          raiseHealth(active, fault)
+          return
+        }
+        const life = active.life
+        // A pause is deliberate: its time must not count towards the next window.
+        if (active.paused === true) {
+          startWindow(life, now)
+          return
+        }
+        // An immediate fault that no longer holds has ended: the device is back, the context
+        // is running, samples are flowing again. Its warning retires on the spot.
+        const current = active.health
+        if (current !== null && current !== undefined && !WINDOW_REASONS.includes(current.reason)) recoverCapture(active)
+        // The window is judged only once it has fully elapsed — the first one soon, later ones
+        // more slowly — and then it starts over.
+        if (now - life.windowStart < windowLength(life)) return
+        const verdict = windowVerdict(life)
+        const spoke = life.windowTextCues > 0
+        life.windows += 1
+        startWindow(life, now)
+        if (verdict !== null) {
+          raiseHealth(active, verdict)
+          return
+        }
+        // A window that did not look bad proves nothing (a fan can keep the level up); only
+        // words that came back retire a standing warning.
+        if (spoke) recoverCapture(active)
+      }, [raiseHealth, recoverCapture])
+
+      /**
+       * Quiet one warning on the person's answer, without forgetting it.
+       *
+       * "Not started yet" and "keep recording" mean the same thing to the watchdog: do not
+       * ask again about this reason for a while. The status line keeps stating it, and one
+       * click brings the checklist back, so a microphone that really is broken is never more
+       * than a glance away.
+       * @param active - Capture session.
+       */
+      const snoozeHealth = React.useCallback((active) => {
+        if (active === null || active.health === null || active.health === undefined) return
+        active.healthSuppressed = { reason: active.health.reason, until: Date.now() + CAPTURE_HEALTH.snoozeMs }
+        closeHealthToast(active)
+        publishHealth(active, null)
       }, [])
+
+      /**
+       * "Yes, the meeting has started": the answer that turns the question into a checklist.
+       * Nothing is stopped: a meeting is still being recorded, and the audio of the silence is
+       * still being written, so a repaired microphone loses nothing.
+       */
+      const answerMeetingStarted = React.useCallback(() => {
+        const active = recorder.active
+        if (active === null || active.health === null || active.health === undefined) return
+        closeHealthToast(active)
+        publishHealth(active, { ...active.health, stage: 'checklist', at: Date.now() })
+      }, [])
+
+      /**
+       * "Not started yet": not a fault. This reason goes quiet for a while; the windows keep
+       * being judged, so a microphone that is actually broken is caught again later.
+       */
+      const answerMeetingNotStarted = React.useCallback(() => {
+        const active = recorder.active
+        if (active === null) return
+        snoozeHealth(active)
+        setNote(t('healthWaitAnother'))
+      }, [snoozeHealth, t])
+
+      /** "Keep recording anyway": this problem goes quiet for a while, a different one does not. */
+      const dismissHealth = React.useCallback(() => {
+        snoozeHealth(recorder.active)
+      }, [snoozeHealth])
+
+      /**
+       * The quiet reminder in the status line was clicked: the person wants the checklist after
+       * all. It opens straight on the checklist, because "has the meeting started?" has
+       * already been answered by reaching for it.
+       */
+      const reopenHealth = React.useCallback(() => {
+        const active = recorder.active
+        const quiet = active === null ? null : active.healthSuppressed
+        if (active === null || quiet === null || quiet === undefined) return
+        active.healthSuppressed = null
+        publishHealth(active, { reason: quiet.reason, urgent: true, stage: 'checklist', at: Date.now() })
+      }, [])
+
+      /**
+       * Take the person to a recording in another conversation that is capturing nothing: show
+       * that conversation, then bring its meeting tab forward once the switch has finished
+       * (the column addresses a mounted conversation surface, which the switch rebuilds).
+       * @param capture - The failing capture.
+       */
+      const goToFailingCapture = React.useCallback((capture) => {
+        try {
+          if (typeof props.revealConversation === 'function') props.revealConversation(capture.sessionId)
+        } catch (failure) {
+          console.warn('meeting-room: could not reveal the failing recording', failure)
+        }
+        window.setTimeout(() => {
+          try {
+            if (typeof props.focusMeetingPanel === 'function') props.focusMeetingPanel()
+          } catch {
+            // The column is still switching; the card is in that conversation's panel anyway.
+          }
+        }, 400)
+      }, [props])
+
+      /**
+       * Ask for the microphone again without ending the meeting — the one-click answer to the
+       * common causes: the default device was wrong, another application had it, a USB or
+       * Bluetooth headset was reconnected, or the system muted it and has just been unmuted.
+       *
+       * The meeting's writer, its cues and its clock are untouched: only the input node of the
+       * live capture is replaced, so nothing recorded so far is lost and the audio file keeps
+       * growing in the same place.
+       */
+      const reacquireMic = React.useCallback(async () => {
+        const active = recorder.active
+        if (active === null || active.sessionId !== sessionId) return
+        setError('')
+        try {
+          // A suspended context is the other half of "no samples": wake it first, or the new
+          // device would deliver nothing into a context nobody is running.
+          try { await active.audio.resume() } catch { /* a closed context will fail below */ }
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
+          let source
+          try { source = active.audio.createMediaStreamSource(stream) } catch (failure) {
+            stream.getTracks().forEach((track) => track.stop())
+            throw failure
+          }
+          try { active.source.disconnect() } catch { /* the removed source may already be gone */ }
+          source.connect(active.node)
+          try { active.stream.getTracks().forEach((track) => track.stop()) } catch { /* already ended */ }
+          active.stream = stream
+          active.source = source
+          active.view.stream = stream
+          watchMicTrack(active, stream)
+          // The counters describe the device that was just replaced, so they start over — and
+          // the two-minute question is asked again from now.
+          resetCaptureHealth(active)
+          setNote(t('healthReacquired'))
+        } catch (failure) {
+          const nm = failure && typeof failure.name === 'string' ? failure.name : ''
+          setError(nm === 'NotAllowedError' || nm === 'PermissionDeniedError'
+            ? t('healthReacquireDenied')
+            : `${t('healthReacquireFailed')}: ${failure instanceof Error ? failure.message : String(failure)}`)
+        }
+      }, [sessionId, t])
 
       /**
        * Open the microphone and attach it to a meeting the host already has open for capture.
@@ -4099,27 +4843,80 @@ function periodBucketOf(startedAt, unit) {
           stopping: false,
           // A paused capture drops what a pause would otherwise record (§5.6).
           paused: false,
+          // Pause bookkeeping for the watchdog: a pause must not look like a dead microphone.
+          pausedSince: 0,
           // Which conversation this recording belongs to, and the display state the capture
           // writes: the shared recorder only mirrors them while that conversation is on screen.
           sessionId,
           view: {},
           heartbeat: options?.heartbeat,
+          // The health watchdog's own intervals, cleared with the capture.
+          watchdog: 0,
+          meter: 0,
+          // What the input has actually delivered (see captureIllness); reset here so a
+          // continued recording judges the device it has NOW, not the one that ended.
+          life: undefined,
+          health: null,
+          healthSuppressed: null,
+          healthSince: 0,
+          healthToast: null,
+          healthToastDismiss: null,
+          level: 0,
         }
+        resetCaptureHealth(active)
         recorder.active = active
+        const msPerSample = 1000 / audio.sampleRate
         node.port.onmessage = (event) => {
           // While paused nothing is buffered, so the exported recording carries no hole.
           if (active.paused === true) return
           const block = event.data
+          const rms = blockRms(block)
           active.pending.push(block)
           active.frames += block.length
           active.captured += block.length
+          // What the input actually delivered in this window, for the health watchdog: a peak
+          // well above zero proves the channel is alive even in a completely silent room,
+          // while next-to-nothing proves it is not. RMS alone cannot tell a quiet room from a
+          // muted device.
+          const peak = blockPeak(block)
+          const life = active.life
+          life.blocks += 1
+          life.lastBlockAt = Date.now()
+          life.windowBlocks += 1
+          if (peak > life.windowPeak) life.windowPeak = peak
+          if (rms >= CUES.silenceRms) life.windowVoiceMs += block.length * msPerSample
+          // The meter jumps to a louder block and decays slowly, so a 250 ms refresh reads as
+          // a level meter instead of flickering between samples.
+          const level = Math.min(1, peak * 3)
+          active.level = level > active.level ? level : active.level * 0.55
           // Endpoint at a pause instead of a fixed clock: a cue then holds what a
           // speaker actually said, rather than being cut mid-sentence. The cap keeps
           // a long monologue from growing without bound.
-          if (blockRms(block) < CUES.silenceRms) active.silenceFrames += block.length
+          if (rms < CUES.silenceRms) active.silenceFrames += block.length
           else active.silenceFrames = 0
           if (!active.inflight && shouldFlush(active)) void flush(active)
         }
+        // The device can disappear mid-meeting (unplugged, taken by another application, put
+        // to sleep). That is reported at once, not at the end of a window.
+        watchMicTrack(active, stream)
+        // A suspended audio context delivers no samples at all. Nothing on this page suspends
+        // it, so the system did — waking it is the first thing to try, and the watchdog
+        // reports it if it stays asleep.
+        audio.onstatechange = () => {
+          if (active.stopping === true) return
+          if (audio.state === 'suspended') void audio.resume().catch(() => undefined)
+        }
+        // The watchdog and the meter are separate on purpose: the meter must be cheap and
+        // smooth, the judgement must be rare. The meter writes straight into the DOM node the
+        // panel rendered, so a level that moves four times a second does not re-render the
+        // panel (and with it, a long transcript) four times a second.
+        active.watchdog = setInterval(() => { runWatchdog(active) }, CAPTURE_HEALTH.tickMs)
+        active.meter = setInterval(() => {
+          const host = recorder.levelHost
+          if (host === null || host === undefined) return
+          const value = active.paused === true || active.stopping === true ? 0 : active.level
+          host.style.width = `${Math.round(value * 100)}%`
+        }, CAPTURE_HEALTH.meterMs)
         // The elapsed clock ticks on captured audio, not on wall time: a pause stops the
         // count without leaving a gap in the recording (§5.6).
         active.ticker = setInterval(() => {
@@ -4162,7 +4959,7 @@ function periodBucketOf(startedAt, unit) {
         } catch (failure) {
           console.warn('meeting-room: could not bring the meeting tab forward', failure)
         }
-      }, [flush, sessionId])
+      }, [flush, runWatchdog, sessionId])
 
       /** Start a new meeting and begin capture. */
       const start = React.useCallback(async () => {
@@ -4205,8 +5002,10 @@ function periodBucketOf(startedAt, unit) {
           const created = await post('/start', { sessionId, terms: termsText, auto, lease: true })
           // A fresh meeting is no longer the one that stopped, so 继续记录 must go away.
           setStoppedAt(0)
-          // The host has a writer open from here on; the heartbeat vouches for the capture.
-          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) })
+          // The host has a writer open from here on; the heartbeat vouches for the capture,
+          // and carries what the input has delivered so far, so the host can say whether this
+          // recording is actually capturing anything without the panel being on screen.
+          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) }, () => captureSnapshot(created.meetingId))
           try {
             await beginCapture(created, { heartbeat })
           } catch (failure) {
@@ -4258,7 +5057,7 @@ function periodBucketOf(startedAt, unit) {
           const created = await post('/resume', { meetingId, lease: true })
           setStoppedAt(0)
           setStopArmed(false)
-          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) })
+          const heartbeat = keepCaptureAlive(created.meetingId, () => { void endedRemotely(created.meetingId) }, () => captureSnapshot(created.meetingId))
           try {
             await beginCapture(created, { continue: true, heartbeat })
           } catch (failure) {
@@ -4421,6 +5220,13 @@ function periodBucketOf(startedAt, unit) {
           setAudioRev((value) => value + 1)
           updateToast(waiting, `${t('stopFinished')} ${waited()}`)
           showProgress(true)
+          // A meeting that ends with an empty transcript is the outcome nobody should only
+          // discover tomorrow: say it now, while the microphone is still at hand. It is a
+          // warning, not an error — a meeting where nobody spoke for its whole length ends the
+          // same way, which is why the wording names both possibilities.
+          if (Array.isArray(reply.segments) && reply.segments.length === 0) {
+            setNote(t('stopNoTranscript'))
+          }
           // The meeting can be picked up again: the primary button becomes 继续记录 (see
           // `resumable`), which reopens the microphone on THIS record instead of a new one.
           setStoppedAt(Date.now())
@@ -4495,6 +5301,30 @@ function periodBucketOf(startedAt, unit) {
       }, [t, terms, visible])
 
       const recording = phase === 'recording' || phase === 'transcribing'
+      /**
+       * The capture's own health verdict, when there is one: `null` while the input works,
+       * otherwise `{ reason, urgent, stage }`. It is kept on the recorder rather than in this
+       * component so it survives a switch to another conversation and back.
+       */
+      const health = rec.health === undefined ? null : rec.health
+      /**
+       * A capture in ANOTHER conversation that has a standing warning. Its own panel is not on
+       * screen — which is exactly how a recording that captured nothing went unnoticed: the
+       * person had switched to a different conversation and nothing here said a word. This
+       * panel names it and offers to take them there.
+       */
+      const foreignCapture = rec.active !== null && rec.active.sessionId !== sessionId && rec.active.health !== null
+        ? rec.active
+        : null
+      /**
+       * A warning the person already answered ("not started yet" / "keep recording"): the card
+       * is gone, but the condition may well remain. The status line keeps stating it, quietly,
+       * until words come back.
+       */
+      const quiet = rec.active !== null && rec.active.sessionId === sessionId && recording && !paused
+        && rec.active.healthSuppressed !== null && rec.active.healthSuppressed !== undefined
+        ? rec.active.healthSuppressed
+        : null
       /**
        * True when the meeting on screen has just stopped and can be picked up again. The primary
        * button then reads 继续记录 instead of 开始记录: "start" on a stopped meeting used to open a
@@ -4892,8 +5722,93 @@ function periodBucketOf(startedAt, unit) {
           ]),
           // Recording and the meeting's own actions belong to the session's meeting, so they
           // step aside while a historical meeting is being read (§5.4).
+        //
+        // The capture-health card is the answer to the failure that has no symptom: a meeting
+        // that records nothing while everything looks normal. It asks the one question that
+        // separates "the meeting has not started yet" from "the microphone is not working",
+        // then hands over the checklist. It sits above the status line, where the person who
+        // just looked at the clock is already looking.
+        health === null || viewed !== null || !recording ? null : h('div', {
+          key: 'health',
+          style: styles.healthCard,
+          role: 'alert',
+          'aria-live': 'assertive',
+        }, [
+          h('div', { key: 'title', style: styles.healthTitle }, `${t('healthTitle')}：${t(HEALTH_KEYS[health.reason] ?? 'healthDead')}`),
+          health.stage === 'checklist'
+            ? h('pre', { key: 'checklist', style: styles.healthList }, t('healthChecklist'))
+            : h('p', { key: 'ask', style: styles.healthAsk }, t('healthAsk')),
+          h('div', { key: 'healthactions', style: styles.row }, health.stage === 'checklist' ? [
+            h(Btn, {
+              key: 'reacquire',
+              type: 'button',
+              style: styles.button,
+              onClick: () => { void reacquireMic() },
+            }, t('healthReacquire')),
+            h(Btn, {
+              key: 'dismiss',
+              type: 'button',
+              style: styles.smallButton,
+              onClick: () => dismissHealth(),
+            }, t('healthDismiss')),
+          ] : [
+            h(Btn, {
+              key: 'started',
+              type: 'button',
+              style: styles.button,
+              onClick: () => answerMeetingStarted(),
+            }, t('healthStarted')),
+            h(Btn, {
+              key: 'notyet',
+              type: 'button',
+              style: styles.smallButton,
+              onClick: () => answerMeetingNotStarted(),
+            }, t('healthNotYet')),
+          ]),
+        ]),
+        // The same warning about a recording in ANOTHER conversation. The person who starts a
+        // meeting and then works somewhere else was told nothing: the card, the corner notice
+        // and the status line all lived in the panel of the conversation that was recording.
+        foreignCapture === null || viewed !== null ? null : h('div', {
+          key: 'foreignhealth',
+          style: styles.healthCard,
+          role: 'alert',
+          'aria-live': 'assertive',
+        }, [
+          h('div', { key: 'title', style: styles.healthTitle }, `${t('healthElsewhere')}：${t(HEALTH_KEYS[foreignCapture.health.reason] ?? 'healthDead')}`),
+          h('div', { key: 'foreignactions', style: styles.row }, [
+            h(Btn, {
+              key: 'go',
+              type: 'button',
+              style: styles.button,
+              onClick: () => { goToFailingCapture(foreignCapture) },
+            }, t('healthGoThere')),
+          ]),
+        ]),
         // Pause/resume and the switch guard are state changes a screen reader must hear.
-        h('span', { key: 'status', style: styles.status, role: 'status', 'aria-live': 'polite' }, status),
+        h('div', { key: 'statusrow', style: styles.row }, [
+          h('span', { key: 'status', style: styles.status, role: 'status', 'aria-live': 'polite' }, status),
+          // A warning the person answered still has its condition; this line keeps saying so
+          // until words come back, and one click reopens the checklist.
+          quiet === null ? null : h('span', {
+            key: 'quiet',
+            style: styles.quietLine,
+            role: 'status',
+            title: t('healthQuietHint'),
+            onClick: () => reopenHealth(),
+          }, `⚠ ${t(HEALTH_KEYS[quiet.reason] ?? 'healthDead')}`),
+          // The input level, while a meeting records: flat for ten seconds is a fault the
+          // person can see, without waiting for a window to be judged.
+          recording && !paused ? h('span', {
+            key: 'meter',
+            style: styles.meterTrack,
+            title: t('meterHint'),
+            'aria-hidden': true,
+          }, h('span', {
+            style: styles.meterFill,
+            ref: (element) => { recorder.levelHost = element },
+          })) : null,
+        ]),
         // The note pad is the handwriting pad and nothing else: one tool, one body, no tabs to
         // switch between. The terminology list lives with the other occasional settings, in
         // the More menu.
@@ -5762,13 +6677,25 @@ function periodBucketOf(startedAt, unit) {
     }
 
     /**
-     * Show the tab's title from the sidebar registry.
+     * Show the tab's title from the sidebar registry, with the installed version beside it.
+     *
+     * The tab chip is the one place the plugin is identified on screen without opening it, so
+     * it is where "which build am I running?" is answerable at a glance: after an upgrade it
+     * is the fastest way to tell a stale page from a fresh install.
      * @param props - Framework-bound tab identity.
-     * @returns the tab title.
+     * @returns the tab title and its version tag.
      */
     function MeetingTabTitle(props) {
       const tab = props.useTabInfo()
-      return h(React.Fragment, null, tab.tab.title)
+      const version = useInstalledVersion()
+      return h(React.Fragment, null, [
+        h('span', { key: 'title' }, tab.tab.title),
+        version === '' ? null : h('span', {
+          key: 'version',
+          style: styles.tabVersion,
+          title: `dsh-meeting-room ${version}`,
+        }, `v${version}`),
+      ])
     }
 
     /**
@@ -5942,6 +6869,12 @@ function periodBucketOf(startedAt, unit) {
      * @returns the header button.
      */
     function OpenMeetingButton(props) {
+      // A recording anywhere that is capturing nothing turns this button into a warning. The
+      // header is the one strip on screen whichever conversation is showing: a person who
+      // started a meeting and then switched to another conversation saw nothing at all while
+      // the card waited in the panel of the conversation that was recording.
+      const rec = useRecorder()
+      const failing = rec.active !== null && rec.active.health !== null ? rec.active : null
       // The management page cannot open the right column: the shell refuses to address it
       // until a conversation surface is mounted, and that page is holding the main area. This
       // button sits in the conversation's own header, so it is mounted exactly when opening
@@ -5976,6 +6909,19 @@ function periodBucketOf(startedAt, unit) {
         }, 300)
         return () => clearInterval(timer)
       }, [props])
+      if (failing !== null) {
+        const reason = props.t(HEALTH_KEYS[failing.health.reason] ?? 'healthDead')
+        return h(Btn, {
+          type: 'button',
+          style: { ...styles.headerButton, ...styles.headerAlert },
+          title: `${props.t('healthTitle')}：${reason}`,
+          'aria-label': `${props.t('healthShort')}：${reason}`,
+          onClick: () => {
+            if (typeof props.reveal === 'function') props.reveal(failing.sessionId)
+            else props.open()
+          },
+        }, `⚠ ${props.t('healthShort')}`)
+      }
       return h(Btn, {
         type: 'button',
         style: styles.headerButton,
@@ -6604,6 +7550,9 @@ function periodBucketOf(startedAt, unit) {
      */
     function MeetingHubPage(props) {
       const t = props.t
+      // The plugin's own page is where someone lands after clicking its menu row: the version
+      // belongs here, read from the host so it can never disagree with what is installed.
+      const version = useInstalledVersion()
       const [records, setRecords] = React.useState([])
       // The hub used to read the newest 200 and silently stop there; the host caps at 200,
       // so an older archive needs explicit pages (§5.2).
@@ -7347,7 +8296,14 @@ function periodBucketOf(startedAt, unit) {
       ])
 
       return h(Boundary, null, h('section', { style: styles.hub }, [
-        h('h1', { key: 'title', style: styles.hubTitle }, t('hubTitle')),
+        h('h1', { key: 'title', style: styles.hubTitle }, [
+          h('span', { key: 'name' }, t('hubTitle')),
+          version === '' ? null : h('span', {
+            key: 'version',
+            style: styles.hubVersion,
+            title: `dsh-meeting-room ${version}`,
+          }, `v${version}`),
+        ]),
         h('p', { key: 'intro', style: styles.subtitle }, t('hubIntro')),
         h('div', { key: 'status', className: 'mr-card' }, [
           h('div', { key: 'line', style: styles.label }, t('hubCurrent')),
@@ -7753,6 +8709,30 @@ function periodBucketOf(startedAt, unit) {
               }),
             ]),
             h('span', { key: 'cuehint', style: styles.hint }, t('transcriptCueHint')),
+            // When the input itself is checked. The first check comes soon after recording
+            // starts — a meeting that began with a dead microphone should hear of it quickly —
+            // and the ones through the meeting a little more slowly, because a meeting in
+            // progress has quiet stretches that mean nothing.
+            h('span', { key: 'capturetitle', style: styles.label }, t('captureCheckTitle')),
+            h('div', { key: 'capturecheck', style: styles.row }, [
+              h('span', { key: 'first', style: styles.status }, t('captureFirst')),
+              h(Field, {
+                key: 'firstvalue',
+                type: 'number',
+                style: styles.inlineInput,
+                value: String(transcriptDraft?.captureFirstSeconds ?? ''),
+                onChange: (event) => setTranscriptDraft((draft) => ({ ...(draft ?? transcript), captureFirstSeconds: Number(event.target.value) })),
+              }),
+              h('span', { key: 'window', style: styles.status }, t('captureWindow')),
+              h(Field, {
+                key: 'windowvalue',
+                type: 'number',
+                style: styles.inlineInput,
+                value: String(transcriptDraft?.captureWindowSeconds ?? ''),
+                onChange: (event) => setTranscriptDraft((draft) => ({ ...(draft ?? transcript), captureWindowSeconds: Number(event.target.value) })),
+              }),
+            ]),
+            h('span', { key: 'capturehint', style: styles.hint }, t('captureCheckHint')),
             h('span', { key: 'rulecount', style: styles.hint }, `${t('transcriptRules')}：${(transcriptDraft?.normalizeRules ?? []).length}/${transcriptRules.length}`),
             h('div', { key: 'transcriptactions', style: styles.row }, [
               h(Btn, { key: 'save', type: 'button', style: styles.button, onClick: () => { void saveTranscript() } }, t('transcriptSave')),
@@ -8033,6 +9013,9 @@ function periodBucketOf(startedAt, unit) {
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'meeting-room: dictionaries')
         const t = ctx.locale.bind(NS)
+        // Read the installed version as soon as the half loads: the menu row's label thunk and
+        // the tab chip both consult it, and the About dialog reuses the same answer.
+        void loadVersion()
 
         /**
          * Resolve the shared layout store product (state plus actions). The store seat
@@ -8386,7 +9369,24 @@ function periodBucketOf(startedAt, unit) {
           id: 'meeting-room.open',
           order: 20,
           locale: NS,
-          inject: () => ({ open: () => toggleMeetingFocus(), openOnly: () => openMeetingFocus(false) }),
+          inject: () => ({
+            open: () => toggleMeetingFocus(),
+            openOnly: () => openMeetingFocus(false),
+            /**
+             * Show the conversation whose recording is capturing nothing, then open its
+             * meeting tab. The header button in any conversation can offer this.
+             * @param sessionId - The recording's conversation.
+             */
+            reveal: (sessionId) => {
+              try {
+                const workspace = ctx.get('uiWorkspace')
+                if (workspace !== undefined && typeof sessionId === 'string' && sessionId !== '') workspace.openSession(sessionId)
+              } catch (failure) {
+                console.warn('meeting-room: could not reveal the failing recording', failure)
+              }
+              openMeetingFocus(false)
+            },
+          }),
         }, OpenMeetingButton))
 
         // The left-sidebar row and its main-panel page share one id: the row addresses the page.
@@ -8456,7 +9456,10 @@ function periodBucketOf(startedAt, unit) {
           }),
         }, MeetingHubPage))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS, label: () => t('hubTitle'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS,
+          // The row's projection text (and its tooltip): the version rides along so the plugin
+          // can be identified as a specific build from the menu itself, not only from About.
+          label: () => (installedVersion.text === '' ? t('hubTitle') : `${t('hubTitle')} · v${installedVersion.text}`),
         }, MeetingPanelIcon))
         try {
           ctx.slots.inject('plugins.bundle.activation', () => ctx.slots.register({ name: 'plugins.bundle.activation', key: 'dsh-meeting-room', locale: NS }, SetupNotice))

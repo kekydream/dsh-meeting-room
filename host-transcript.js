@@ -30,6 +30,33 @@ export const MAX_LINE_CHARS = 60
 /** The limits a cue's length may be set to, so a typo cannot make recording unusable. */
 export const CHUNK_LIMITS = { minSeconds: 0.5, maxSeconds: 30, silenceRms: [0.002, 0.08], holdSeconds: 0.1, lineChars: [20, 200] }
 
+/**
+ * When the capture itself is checked, in seconds. The first check comes soon after recording
+ * starts — a meeting that began with a dead microphone should hear of it quickly — and the
+ * checks through the meeting a little more slowly, because a meeting in progress has quiet
+ * stretches that mean nothing. Both are settings (Meeting management → Settings).
+ */
+export const CAPTURE_FIRST_SECONDS = 10
+export const CAPTURE_WINDOW_SECONDS = 20
+
+/** What the two timings may be set to, so a typo cannot make the check constant or absent. */
+export const CAPTURE_LIMITS = { seconds: [1, 300] }
+
+/**
+ * The check timings as last read. The host's own capture diagnosis is synchronous and runs
+ * inside a tool answer, so it reads this rather than the settings file; every transcription
+ * refreshes it, which during a recording means once per cue.
+ */
+let checkTiming = { first: CAPTURE_FIRST_SECONDS, window: CAPTURE_WINDOW_SECONDS }
+
+/**
+ * The capture-check timings currently in force.
+ * @returns `{ first, window }` in seconds.
+ */
+export function captureCheckSeconds() {
+  return { ...checkTiming }
+}
+
 /** Defaults for the transcript section. */
 export function defaultTranscriptSettings() {
   return {
@@ -41,6 +68,8 @@ export function defaultTranscriptSettings() {
     silenceRms: SILENCE_RMS,
     silenceHoldSeconds: SILENCE_HOLD_SECONDS,
     maxLineChars: MAX_LINE_CHARS,
+    captureFirstSeconds: CAPTURE_FIRST_SECONDS,
+    captureWindowSeconds: CAPTURE_WINDOW_SECONDS,
   }
 }
 
@@ -52,7 +81,10 @@ export async function readTranscriptSettings() {
   const settings = await readSettings()
   const stored = settings.transcript
   const transcript = defaultTranscriptSettings()
-  if (stored === null || typeof stored !== 'object') return transcript
+  if (stored === null || typeof stored !== 'object') {
+    checkTiming = { first: CAPTURE_FIRST_SECONDS, window: CAPTURE_WINDOW_SECONDS }
+    return transcript
+  }
   if (typeof stored.normalize === 'boolean') transcript.normalize = stored.normalize
   if (Array.isArray(stored.normalizeRules)) {
     const known = new Set(DEFAULT_RULES)
@@ -72,6 +104,11 @@ export async function readTranscriptSettings() {
   if (Number.isFinite(hold)) transcript.silenceHoldSeconds = clamp(hold, CHUNK_LIMITS.holdSeconds, 5)
   const lineChars = Number(stored.maxLineChars)
   if (Number.isFinite(lineChars)) transcript.maxLineChars = Math.round(clamp(lineChars, CHUNK_LIMITS.lineChars[0], CHUNK_LIMITS.lineChars[1]))
+  const first = Number(stored.captureFirstSeconds)
+  if (Number.isFinite(first)) transcript.captureFirstSeconds = clamp(first, CAPTURE_LIMITS.seconds[0], CAPTURE_LIMITS.seconds[1])
+  const window = Number(stored.captureWindowSeconds)
+  if (Number.isFinite(window)) transcript.captureWindowSeconds = clamp(window, CAPTURE_LIMITS.seconds[0], CAPTURE_LIMITS.seconds[1])
+  checkTiming = { first: transcript.captureFirstSeconds, window: transcript.captureWindowSeconds }
   return transcript
 }
 
@@ -100,7 +137,14 @@ export async function writeTranscriptSettings(patch) {
   if (Number.isFinite(hold)) next.silenceHoldSeconds = clamp(hold, CHUNK_LIMITS.holdSeconds, 5)
   const lineChars = Number(patch?.maxLineChars)
   if (Number.isFinite(lineChars)) next.maxLineChars = Math.round(clamp(lineChars, CHUNK_LIMITS.lineChars[0], CHUNK_LIMITS.lineChars[1]))
+  const first = Number(patch?.captureFirstSeconds)
+  if (Number.isFinite(first)) next.captureFirstSeconds = clamp(first, CAPTURE_LIMITS.seconds[0], CAPTURE_LIMITS.seconds[1])
+  const window = Number(patch?.captureWindowSeconds)
+  if (Number.isFinite(window)) next.captureWindowSeconds = clamp(window, CAPTURE_LIMITS.seconds[0], CAPTURE_LIMITS.seconds[1])
   settings.transcript = next
+  // The host's synchronous diagnosis reads this cache, so a save must take effect at once
+  // rather than at the next read.
+  checkTiming = { first: next.captureFirstSeconds, window: next.captureWindowSeconds }
   await writeSettings({ ...settings, transcript: next })
   return next
 }

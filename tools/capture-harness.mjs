@@ -13,7 +13,8 @@
  * 用法（在任意装有 jsdom、react、react-dom 的目录里运行，例如先 `npm i --no-save jsdom react react-dom`）：
  *   node <插件目录>/tools/capture-harness.mjs [插件目录] [场景,场景…]
  * 场景：happy（停一场再开一场、换对话再开一场）| micfail（麦克风被占用）| reload（录音中页面刷新）
- *       | switchaway（录音时切换到别的对话）　　默认全部。任一场景失败时退出码为 1。
+ *       | switchaway（录音时切换到别的对话）| silent（只有绝对静音、巡检弹卡并换设备）
+ *       | norec（有音频但识别不出字）　　默认全部。任一场景失败时退出码为 1。
  *
  * 本插件由博尔塔拉融媒体中心媒体传播与认知重点实验室制作。
  * 制作人：杨道泉　邮箱：yangdaoquan@qq.com
@@ -26,7 +27,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway'] = process.argv.slice(2)
+const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec'] = process.argv.slice(2)
 // The stand-ins are not dependencies of this package: they are resolved from wherever the
 // command is run, so a scratch directory can hold them without touching the plugin.
 const scratchRequire = createRequire(join(process.cwd(), 'package.json'))
@@ -56,9 +57,11 @@ const { speakerState } = await load('host-speaker.js')
 speakerState.phase = 'failed'
 
 let chunkCalls = 0
+/** When set, the fake recogniser returns no text — a model that hears audio and produces nothing. */
+let speechReturnsNothing = false
 const fakeSpeech = {
   resolve: ({ audio }) => ({ audio }),
-  transcribe: async () => { chunkCalls += 1; await sleep(20); return { text: `第${chunkCalls}句话。` } },
+  transcribe: async () => { chunkCalls += 1; await sleep(20); return { text: speechReturnsNothing ? '' : `第${chunkCalls}句话。` } },
   snapshot: () => ({ providers: [{ id: 'fake', preparation: { phase: 'ready' } }], selection: { providerId: 'fake', language: 'zh' } }),
   prepare() {},
 }
@@ -153,6 +156,21 @@ const React = scratchRequire('react')
 const { createRoot } = await import(pathToFileURL(scratchRequire.resolve('react-dom/client')).href)
 const clientSource = await fs.readFile(join(pluginDir, 'client.js'), 'utf8')
 
+/**
+ * Shorten the capture-check timings (in seconds) through the real settings route, so a
+ * scenario that exercises the watchdog need not wait the real ten and twenty seconds. The
+ * panel reads the settings when it mounts, exactly as it does for a person who changed them
+ * under Meeting management → Settings; the judgement itself is untouched.
+ * @param seconds - What both timings are set to.
+ */
+async function setCaptureTiming(seconds) {
+  const response = await bridgeFetch('/meeting-room/transcript', {
+    method: 'POST',
+    body: JSON.stringify({ captureFirstSeconds: seconds, captureWindowSeconds: seconds }),
+  })
+  if (!response.ok) throw new Error(`setting the capture timing failed: ${response.status}`)
+}
+
 /** Timers of the current "page"; a reload clears them, as leaving a page really does. */
 let teardownPage = () => {}
 function newPageTimers() {
@@ -206,6 +224,10 @@ function loadPage() {
   const panel = registered['sidebar.right.pane.tab:dsh-meeting-room']
   if (panel === undefined) throw new Error('meeting-room: the meeting panel did not register')
   return {
+    /** Every slot entry this page registered, by `name:key`; scenarios mount extras from it. */
+    registered,
+    /** The page's own copy of the locale function, for the extra components a scenario mounts. */
+    t,
     async mount(sessionId) {
       const host = window.document.createElement('div')
       window.document.body.appendChild(host)
@@ -395,6 +417,120 @@ const scenarios = {
     const second = await askToRecord('session-sw-b', 'A 停止之后，在 B 开始')
     if (second !== null) { await stopMeeting(view); await waitFor(() => recordingFor('session-sw-b') === undefined, 25000, 'B：停止') }
     await view.unmount()
+  },
+
+  /**
+   * 录音在跑，但麦克风送来的全是绝对静音（被静音、选错设备、设备坏了）。
+   *
+   * 这是本次要防的「静默失败」：时钟在走、按钮正常，实录一个字都没有，人要到会议结束才发现。
+   * 巡检的两个时间通过真实的设置接口都改成 1 秒（默认首次 10 秒、之后 20 秒），此外全部是真实逻辑。
+   * 先正常说两句、再让麦克风变哑——整场累计的判据会被开头那几句「糊住」，只有按窗口判才能发现中途失效。
+   */
+  async silent() {
+    await setCaptureTiming(1)
+    speechReturnsNothing = false
+    const page = loadPage()
+    sessions.ensureMeetingForSession(hostCtx, { id: 'session-silent', header: { createdAt: Date.now() } })
+    sessions.ensureMeetingForSession(hostCtx, { id: 'session-elsewhere', header: { createdAt: Date.now() } })
+    const view = await page.mount('session-silent')
+    const meeting = await askToRecord('session-silent', '静音的一场')
+    if (meeting === null) { await view.unmount(); return }
+    // 开头一切正常：说话、出字。
+    await speakInto(meeting, '静音：开场')
+    // 然后麦克风变哑：数据块还在流，但每一块都是 0。
+    const feeding = setInterval(() => speak(0, 12), 200)
+    const card = await waitFor(() => view.host.textContent.includes('录音采集异常'), 25000, '静音：提示卡出现')
+    clearInterval(feeding)
+    expect(card !== null, '一个检测窗口内没有有效音频时弹出提示卡（哪怕开头是正常的）')
+    const question = await waitFor(() => view.host.textContent.includes('这场会议是否已经开始了'), 5000, '静音：先问会议是否开始')
+    expect(question !== null, '提示卡先问「这场会议是否已经开始了」')
+    expect(view.host.textContent.includes('绝对静音'), '提示卡说出「绝对静音」这个具体原因')
+    log('   提示卡标题：', (view.host.textContent.match(/录音采集异常[：:][^按]*/) ?? [''])[0].slice(0, 60))
+
+    // 人切到了别的对话：那里也要知道有一场录音出事了。
+    await view.unmount()
+    const elsewhere = await page.mount('session-elsewhere')
+    const told = await waitFor(() => elsewhere.host.textContent.includes('另一场会议正在录音，但采集异常'), 5000, '静音：别的对话也提示')
+    expect(told !== null, '切到别的对话时，面板照样提示「另一场会议正在录音，但采集异常」')
+    let revealed = ''
+    const header = page.registered['conversation.session.header.actions:meeting-room.open']
+    expect(header !== undefined, '标题栏按钮已注册')
+    const headerHost = window.document.createElement('div')
+    window.document.body.appendChild(headerHost)
+    const headerRoot = createRoot(headerHost)
+    headerRoot.render(React.createElement(header.Component, {
+      t: page.t,
+      ...header.options.inject(),
+      reveal: (id) => { revealed = id },
+    }))
+    await sleep(400)
+    expect(headerHost.textContent.includes('录音异常'), '标题栏的「会议记录」按钮变成「录音异常」')
+    headerHost.querySelector('button').dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    await sleep(100)
+    expect(revealed === 'session-silent', '点标题栏按钮会跳到正在录音的那场会议所在对话')
+    headerRoot.unmount()
+    headerHost.remove()
+    await elsewhere.unmount()
+
+    // 回到录音的对话，先答「还没开始」：卡片收起，状态行留一行可点的提醒。
+    const back = await page.mount('session-silent')
+    await sleep(400)
+    expect(back.host.textContent.includes('录音采集异常'), '回到录音的对话，提示卡还在')
+    await click(back.host, '还没开始，继续等')
+    expect(!back.host.textContent.includes('这场会议是否已经开始了'), '答「还没开始」后不再追问')
+    const quietLine = back.host.querySelector('span[title*="没有检测到有效的声音"]')
+    expect(quietLine !== null, '状态行保留一行「尚未检测到…」的提醒')
+    if (quietLine !== null) {
+      quietLine.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      await sleep(200)
+    }
+    const checklist = await waitFor(() => back.host.textContent.includes('声音设置'), 5000, '静音：硬件排查清单')
+    expect(checklist !== null, '点状态行的提醒，直接给出麦克风排查清单')
+
+    const micBefore = micCalls
+    await click(back.host, '重新获取麦克风')
+    const reacquired = await waitFor(() => micCalls > micBefore, 5000, '静音：重新获取麦克风')
+    expect(reacquired !== null, '「重新获取麦克风」真的重开设备，而不是只换一行提示')
+    expect(recordingFor('session-silent') === meeting, '换设备不会结束这场会议')
+    log('   重取麦克风后仍在录同一场：', recordingFor('session-silent') === meeting)
+    // 设备修好：说话就该出字，提示卡与提醒行都撤下。
+    await speakInto(meeting, '静音：修好之后')
+    expect(!back.host.textContent.includes('录音采集异常'), '恢复出字后提示卡自动撤下')
+    expect(back.host.querySelector('span[title*="没有检测到有效的声音"]') === null, '恢复出字后提醒行也撤下')
+    await stopMeeting(back)
+    await waitFor(() => recordingFor('session-silent') === undefined, 25000, '静音：停止')
+    await back.unmount()
+    await setCaptureTiming(10)
+    await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
+  },
+
+  /**
+   * 录音在跑，音频也到了，但识别一直不出字（模型坏了、语言不对、输入其实是噪声）。
+   * 这是「没有有效录音」的另一半：不是没声音，是声音没有变成文字。
+   */
+  async norec() {
+    await setCaptureTiming(1)
+    speechReturnsNothing = true
+    const page = loadPage()
+    sessions.ensureMeetingForSession(hostCtx, { id: 'session-norec', header: { createdAt: Date.now() } })
+    const view = await page.mount('session-norec')
+    const meeting = await askToRecord('session-norec', '有声音没文字的一场')
+    if (meeting === null) { await view.unmount(); return }
+    const feeding = setInterval(() => speak(14, 6), 500)
+    const card = await waitFor(() => view.host.textContent.includes('录音采集异常'), 30000, '不出字：提示卡出现')
+    clearInterval(feeding)
+    expect(card !== null, '有音频但识别不出文字时弹出提示卡')
+    expect(view.host.textContent.includes('识别不出任何文字'), '提示卡说出「有音频但识别不出文字」')
+    log('   提示卡标题：', (view.host.textContent.match(/录音采集异常[：:][^按]*/) ?? [''])[0].slice(0, 60))
+    // 识别恢复后，提示卡撤下，实录继续。
+    speechReturnsNothing = false
+    await speakInto(meeting, '不出字：识别恢复之后')
+    expect(!view.host.textContent.includes('录音采集异常'), '识别恢复出字后提示卡自动撤下')
+    await stopMeeting(view)
+    await waitFor(() => recordingFor('session-norec') === undefined, 25000, '不出字：停止')
+    await view.unmount()
+    await setCaptureTiming(10)
+    await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
   },
 }
 

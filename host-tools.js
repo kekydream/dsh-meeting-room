@@ -77,7 +77,7 @@ import { ensureMeetingForSession, meetingForSession, captureIsLive, staleCapture
 import { relabelFromRecording, knownSpeakerLabels } from './host-speaker.js'
 import { centroidsOf } from './host-voices.js'
 import { normalizeText } from './host-text.js'
-import { readTranscriptSettings } from './host-transcript.js'
+import { readTranscriptSettings, captureCheckSeconds } from './host-transcript.js'
 
 // Re-export regex constants and seenText so consumers can import from this module.
 export {
@@ -157,6 +157,33 @@ export function periodOf(kind, startedAt) {
 
 /** Chinese label per kind, used in the reading text the model gets. */
 const KIND_TEXT = { '': '通用', briefing: '晨会', review: '复盘会', weekly: '例会', monthly: '总结会' }
+
+/**
+ * The capture problems the panel's input watchdog reports, in words an agent can relay.
+ * Kept next to the other label tables so one reason has one phrase wherever it is read.
+ */
+const CAPTURE_REASON_TEXT = {
+  noBlocks: '开始后一直没有收到音频数据，录音链路可能已经断开',
+  stall: '音频数据在录制中途中断',
+  micLost: '麦克风已断开或被其他程序占用',
+  suspended: '音频被系统挂起（睡眠、锁屏或切换设备）',
+  dead: '收到的音频几乎是绝对静音（麦克风被静音、选错设备或已经损坏）',
+  noVoice: '有音频但一直没有达到人声强度（麦克风太远或增益过低）',
+  noText: '有音频但识别不出任何文字',
+  recognizerFailed: '语音识别连续失败',
+}
+
+/**
+ * The capture-check timings the host falls back on when no panel is reporting, taken from the
+ * same settings the panel judges by (`captureCheckSeconds`). A file with no bytes at all after
+ * the first-check interval is a hard fact; a transcript with no cue yet is softer evidence —
+ * a quiet opening is ordinary — so that one waits for a whole in-meeting interval.
+ * @param kind - `first` or `window`.
+ * @returns the interval in seconds.
+ */
+function captureWarnSeconds(kind) {
+  return captureCheckSeconds()[kind]
+}
 
 /**
  * The label for one kind, for text a person reads or the picker searches.
@@ -1977,6 +2004,68 @@ export async function readTranscript(args, exec) {
 }
 
 /**
+ * What a live recording's capture has actually delivered, as lines an agent can relay.
+ *
+ * This is the host's own answer to "the meeting is running but nothing is being recorded",
+ * and it deliberately does not depend on the browser panel: the panel reports its counters on
+ * the heartbeat (`/alive`), but a panel that was closed — or a page that is on another screen —
+ * still leaves two facts here. A writer with zero bytes after the first-check interval means
+ * no audio ever arrived; a meeting with plenty of recorded seconds and no cue at all means
+ * audio arrived and the recogniser produced nothing. Both are the silent failure this check
+ * exists for.
+ * @param meeting - Meeting record.
+ * @param recording - Whether a capture is attached right now.
+ * @param now - Current time, for tests.
+ * @returns warning lines; empty when nothing is wrong.
+ */
+function captureWarnings(meeting, recording, now = Date.now()) {
+  const lines = []
+  let warned = false
+  const startedAt = typeof meeting.startedAt === 'number' ? meeting.startedAt : now
+  const elapsed = Math.max(0, Math.round((now - startedAt) / 1000))
+  const audioBytes = typeof meeting.audioBytes === 'number' ? meeting.audioBytes : 0
+  const health = meeting.captureHealth
+  // The panel's report is only about the device it is holding right now: a report older than
+  // the heartbeat interval has been superseded (or the panel is gone), so it is not repeated.
+  const fresh = health !== undefined && health !== null && typeof health.at === 'number' && now - health.at < 30_000
+  if (recording) {
+    const reported = fresh && typeof health.reason === 'string' && health.reason !== ''
+    if (reported) {
+      const what = CAPTURE_REASON_TEXT[health.reason] ?? '面板报告采集异常'
+      lines.push(`采集：⚠ ${what}（已录 ${clockOf(elapsed)}，峰值 ${typeof health.peak === 'number' ? health.peak : 0}）`)
+      warned = true
+    }
+    if (audioBytes === 0 && elapsed >= captureWarnSeconds('first')) {
+      // A hard fact whatever any panel says: nothing has reached the file.
+      lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，录音文件仍是 0 字节——没有收到任何音频。`)
+      warned = true
+    } else if (!fresh && meeting.segments.length === 0 && elapsed >= captureWarnSeconds('window')) {
+      // No panel report to trust, so the file itself has to speak.
+      lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，实录 0 段——有音频，但没有识别出文字。`)
+      warned = true
+    } else if (fresh && !reported) {
+      // The panel judged its last window and found nothing wrong: say so, with the numbers, so
+      // an empty transcript in a quiet opening minute is not mistaken for a dead microphone.
+      const voice = typeof health.voiceMs === 'number' ? (health.voiceMs / 1000).toFixed(1) : '0'
+      const cues = typeof health.cues === 'number' ? health.cues : 0
+      const textCues = typeof health.textCues === 'number' ? health.textCues : 0
+      lines.push(`录音输入：正常（已录 ${clockOf(elapsed)}；最近一个检测窗口：人声 ${voice} 秒，识别 ${textCues}/${cues} 段有文字）`)
+    }
+  } else if (audioBytes > 0 && meeting.segments.length === 0) {
+    // A finished meeting may legitimately hold no speech (nobody talked), so this is worded
+    // as a fact to check rather than a verdict.
+    lines.push('采集：本场没有识别到任何文字，录音文件已保存但实录为空。')
+    warned = true
+  }
+  if (warned) {
+    lines.push('提示：确认这场会议是否已经开始。若已开始，请用户排查麦克风（系统静音、输入设备选错、'
+      + '隐私权限、被其他程序占用、硬件静音键），修好后在面板点「重新获取麦克风」，不必重开会议；'
+      + '录音文件一直在保存，已录部分不会丢。')
+  }
+  return lines
+}
+
+/**
  * Create/configure the calling session's meeting, or report its live state.
  *
  * The microphone belongs to the browser panel, so `record` does not open it: it leaves a
@@ -2046,6 +2135,9 @@ export function meetingSession(args, exec, ctx) {
       + '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
       + '随后在几秒内开始录音（浏览器第一次会询问麦克风权限）。'
       + '若十几秒后仍未开始，请在面板点「开始记录」。'
+      + '录音开始后默认 10 秒做第一次检测、之后每 20 秒一次（两个时间可在「会议管理 → 设置」里改）；'
+      + '一直没有有效音频、或识别不到文字时，面板会弹出提示卡让用户确认会议是否已经开始，'
+      + '并给出麦克风排查清单；标题栏的「会议记录」按钮同时变成红色的「录音异常」，在别的对话里也能看到。'
   } else if (action !== 'status') {
     return `未知的 action：${action}。可用 create、record 或 status。`
   }
@@ -2059,6 +2151,11 @@ export function meetingSession(args, exec, ctx) {
     `实录：${meeting.segments.length} 段${last === undefined ? '' : `（最后一段 ${clockOf(last.end)}）`}`,
     `要点：${meeting.points.length} 条　工作安排：${meeting.tasks.length} 项`,
   ]
+  // A recording that is running but recording nothing is the failure this line exists for:
+  // the state above looks perfectly healthy, so the diagnosis is added where the reading
+  // happens — including for a panel that is not open, which cannot warn anybody itself.
+  const capture = captureWarnings(meeting, recording)
+  if (capture.length > 0) lines.push('', ...capture)
   if (detached) lines.push('上一场的录音连接曾经断开，已自动收尾并保存。')
   if (action === 'create') {
     lines.push('', recording

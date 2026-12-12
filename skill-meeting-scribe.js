@@ -27,6 +27,10 @@ export const SCRIBE_REMINDER_PROMPT = [
   '1) 先调 meeting_session {action:"status", meetingId:"{meetingId}"} 查看这场会议是否仍在录音；',
   '2) 已停止录音 → 收尾：meeting_read {meetingId:"{meetingId}", limit:400} 读全文 → meeting_write {meetingId:"{meetingId}", mode:"append"} 补写遗漏的要点与工作安排',
   '→ meeting_save_document {meetingId:"{meetingId}", kind:"summary"} 写会议小结 → schedule_delete（用这条提醒自己的 id）→ 告诉用户这一场已结束及条数；',
+  '2b) 回执里出现「采集：」警告（无音频 / 绝对静音 / 有音频无文字 / 录音文件 0 字节 / 实录 0 段）→ 这是「录音在跑但什么都没录到」，比要点更重要，先用一句话告诉用户：'
+    + '（a）这场会议是否已经开始了？（b）已经开始就请排查麦克风：系统静音与音量、输入设备是否选对、Windows 隐私里的麦克风权限、'
+    + '是否被别的软件占用、设备的硬件静音键；改完在会议面板点「重新获取麦克风」，不必重开会议，已录部分不会丢。'
+    + '（c）还没开始就说明继续等待即可。这一轮仍按原样整理已有内容，不要为了排查停下、不要收尾；若警告在下一轮消失，提一句已恢复即可；',
   '3) 仍在录音 → meeting_read {meetingId:"{meetingId}", limit:200}，只整理上次总结之后的新内容，写成要点（decision/point/risk/question）与工作安排',
   '（title 以动词开头；owner、due 只有会上明确说了才填，没说不编；quote 用原话）→ meeting_write {meetingId:"{meetingId}", mode:"append"}；',
   '4) 第一轮还要检查会议名：若为空或「类型 · 日期」占位，用前 5 分钟内容起一个 6–16 字的名称并 meeting_session {action:"create", meetingId:"{meetingId}", title:"…"} 更新；',
@@ -114,6 +118,15 @@ export const MEETING_SCRIBE_SKILL = {
 
 ## 四、每轮做什么（录音进行中）
 
+0. **先看采集是否正常。** \`meeting_session {action:"status"}\` 的回执里若有「采集：」警告
+   （录音文件 0 字节、实录 0 段、面板报告无音频/绝对静音/有音频无文字/识别连续失败），
+   说明**录音在跑但什么都没录到**——这比补要点重要，先说这件事：
+   - 先问一句「这场会议是否已经开始了？」
+   - 已开始 → 请用户排查麦克风：系统静音与音量、输入设备是否选对、Windows 隐私里的
+     麦克风权限、是否被别的软件占用、设备上的硬件静音键；改完在面板点「重新获取麦克风」，
+     **不必重开会议**，录音文件一直在写，已录部分不会丢。
+   - 还没开始 → 说明继续等待即可，不用折腾设备。
+   - 只提醒一次；下一轮警告消失就说一句已恢复，不要反复唠叨。
 1. \`meeting_read {meetingId:"<本场会议 id>", limit:200}\` 读实录。回执里已有「已记录的要点 / 工作安排」，
    据此避免重复。
 2. 只处理**上次整理之后**的新内容（对照时间与已有要点；重复内容不要写第二次）。
@@ -143,6 +156,8 @@ export const MEETING_SCRIBE_SKILL = {
 - 名称只在第一轮补一次，且只补空名/占位名；用户起的名字永远不改。
 - 要点与工作安排都是**草稿**，需要人在面板里确认；不要说「已定稿」。
 - 每场会议只建一个循环提醒；每轮先 \`schedule_list\` 检查，且只认本场的那一个。
+- 采集异常时**不要**自行收尾或删提醒：录音还在跑，只是没录到东西；把排查方法交给用户，
+  由用户决定修设备、重开会议还是继续。
 - 同一场对话里的每一场会议有自己的会议 id：整理循环里每次读写都带 \`meetingId\`；
   只有开始新的一场时的 \`status\` / \`record\` 不带。
 - \`meeting_session\` 说找不到会议、\`create\` 也无法创建时：说明当前会话不能创建会议，
@@ -154,5 +169,5 @@ export const MEETING_SCRIBE_SKILL = {
 /** The tool registration text for `meeting_session`, kept beside the skill it serves. */
 export const MEETING_SESSION_TOOL = {
   name: 'meeting_session',
-  description: 'Create/configure this session\'s meeting, request that the panel start recording, or read whether it is still recording. Use action "create" (no arguments needed) to create or name the meeting and set its type (briefing, review, weekly, monthly, or empty for an ad-hoc meeting); action "record" leaves a start request the meeting panel picks up within seconds and opens itself for — the same take-over as the header\'s 会议记录 button (workspace rail in, meeting column open at its widest) — the microphone stays the browser\'s, so if it is blocked the panel says why, and it serves one meeting at a time, so the answer names a meeting that is still recording elsewhere; action "status" reports recording state, elapsed time, cue count and how many points/tasks are stored. A conversation can hold several meetings (one per recording): pass the meeting id from the 会议 line to read or write one of them, and leave it out only to start the conversation\'s next meeting.',
+  description: 'Create/configure this session\'s meeting, request that the panel start recording, or read whether it is still recording. Use action "create" (no arguments needed) to create or name the meeting and set its type (briefing, review, weekly, monthly, or empty for an ad-hoc meeting); action "record" leaves a start request the meeting panel picks up within seconds and opens itself for — the same take-over as the header\'s 会议记录 button (workspace rail in, meeting column open at its widest) — the microphone stays the browser\'s, so if it is blocked the panel says why, and it serves one meeting at a time, so the answer names a meeting that is still recording elsewhere; action "status" reports recording state, elapsed time, cue count, how many points/tasks are stored, and — when a recording is running but capturing nothing — a 「采集：」 warning that says whether the audio is missing, silent or just not turning into text, so the person can be asked whether the meeting has started yet and then walked through the microphone checklist. A conversation can hold several meetings (one per recording): pass the meeting id from the 会议 line to read or write one of them, and leave it out only to start the conversation\'s next meeting.',
 }

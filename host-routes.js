@@ -92,6 +92,40 @@ function localAsrAvailable(ctx) {
 }
 
 /**
+ * A WAV name this directory does not already use.
+ *
+ * Two meetings can start inside the same second — a stop followed immediately by a start, or
+ * a second conversation — and a name built from the timestamp alone would hand both the same
+ * file. The second writer would overwrite the first recording, and a released meeting with no
+ * audio would delete the other meeting's file on its way out. The name stays readable; a
+ * suffix is added only when the plain stamp is taken.
+ * @param directory - Directory the recording is written to.
+ * @param stamp - The readable timestamp, `YYYY-MM-DD_HH-MM-SS`.
+ * @returns a free file name.
+ */
+async function uniqueAudioName(directory, stamp) {
+  for (let attempt = 1; attempt <= 50; attempt++) {
+    const name = attempt === 1 ? `${stamp}.wav` : `${stamp}-${attempt}.wav`
+    const taken = await stat(join(directory, name)).then(() => true).catch(() => false)
+    if (!taken) return name
+  }
+  return `${stamp}-${Date.now() % 100000}.wav`
+}
+
+/**
+ * A finite number from an untrusted body, or the fallback. The capture counters arrive from
+ * the browser, and they end up in a tool answer: they must never be a string, NaN or Infinity.
+ * @param value - Candidate value.
+ * @param fallback - What to use when it is not a usable number.
+ * @returns the number, bounded to a sane range.
+ */
+function numberOr(value, fallback) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.max(0, Math.min(1e9, number))
+}
+
+/**
  * The vocabulary to send with a cue when cloud recognition is on: the meeting's own terminology,
  * because names and jargon are exactly what a general model gets wrong.
  * @param meeting - Meeting record.
@@ -216,7 +250,7 @@ export function createHandler(ctx) {
         const startedAt = Date.now()
         const directory = exportDirectory()
         await mkdir(directory, { recursive: true })
-        const audioName = `${stampOf(startedAt)}.wav`
+        const audioName = await uniqueAudioName(directory, stampOf(startedAt))
         const audioPath = join(directory, audioName)
         // The header is rewritten with the final payload size when the meeting stops, so
         // the file stays playable both during and after the recording.
@@ -246,6 +280,8 @@ export function createHandler(ctx) {
           pending.audioPath = audioPath
           pending.audioHandle = audioHandle
           pending.audioBytes = 0
+          // A new recording must not inherit what the previous one reported about its input.
+          delete pending.captureHealth
           pending.captureLease = lease
           pending.captureSeenAt = lease ? Date.now() : undefined
           await nudgeScribe(ctx, sessionId, pending, body.auto === true)
@@ -299,6 +335,26 @@ export function createHandler(ctx) {
           return
         }
         meeting.captureSeenAt = Date.now()
+        // What the panel's input has actually delivered since the capture began — the few
+        // counters only: a peak, how much speech-level audio arrived, how many cues came back
+        // with text. It is stored so `meeting_session` can answer "is this recording actually
+        // capturing anything?" even when the panel is behind another tab, and so a report that
+        // stops refreshing is recognisable as a panel that is gone (the `at` stamp).
+        const health = body.health
+        if (health !== null && typeof health === 'object') {
+          meeting.captureHealth = {
+            blocks: numberOr(health.blocks, 0),
+            peak: numberOr(health.peak, 0),
+            voiceMs: numberOr(health.voiceMs, 0),
+            cues: numberOr(health.cues, 0),
+            textCues: numberOr(health.textCues, 0),
+            failures: numberOr(health.failures, 0),
+            // Bounded and whitelisted: this text ends up in a tool answer, so it must not be
+            // able to carry anything but one of the known reasons.
+            reason: typeof health.reason === 'string' && health.reason !== '' ? health.reason.slice(0, 24) : '',
+            at: Date.now(),
+          }
+        }
         sendJson(res, 200, { ok: true, recording: true })
         return
       }
@@ -367,6 +423,8 @@ export function createHandler(ctx) {
         // A continued recording reports in like a new one; its gallery is kept (same meeting).
         meeting.captureLease = lease
         meeting.captureSeenAt = lease ? Date.now() : undefined
+        // The continued recording judges the device it has now, not the one that ended.
+        delete meeting.captureHealth
         // The agent's five-minute loop stopped with the recording, so a resume asks it to take
         // the meeting up again — the same prompt a manual Start sends.
         await nudgeScribe(ctx, meeting.sessionId, meeting, body.auto === true)

@@ -32,8 +32,11 @@ export function recordOf(meeting) {
   // derived from those embeddings and are deliberately NOT persisted either: the voice library
   // (host-voices.js) is the only place a voice profile is kept, and it is written only when a
   // person names a speaker. The capture lease (the heartbeat stamp and whether the panel
-  // asked for one) describes a live browser capture, which never survives a restart.
-  const { audioHandle, controller, voiceCentroids, recentPcm, recordRequestedAt, captureSeenAt, captureLease, ...rest } = meeting
+  // asked for one) describes a live browser capture, which never survives a restart. The
+  // capture-health report is the same kind of fact: it describes the device one page was
+  // holding, so restoring it after a restart would describe a microphone nobody has — and a
+  // reopened meeting would claim an input problem nothing can be reporting.
+  const { audioHandle, controller, voiceCentroids, recentPcm, recordRequestedAt, captureSeenAt, captureLease, captureHealth, ...rest } = meeting
   // Defensive on purpose: one malformed record (an import, a hand-edited file) must not
   // throw here, because this runs inside the 5-second flush loop and would take every
   // later meeting's write down with it.
