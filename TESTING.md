@@ -67,6 +67,25 @@ node <插件目录>\tools\capture-harness.mjs . micfail,reload
 （替换 `client.js` 源码里的 `firstCheckMs`），判据、提示卡与换设备全是真实逻辑；
 preview.8 修复前的代码在 `micfail` / `reload` / `switchaway` 三个场景下共有 9 项不成立。
 
+### 界面冒烟：版本号在界面上真的出现
+
+`smoke.mjs` 只能断言源码里出现过哪些字符串；而「版本号是从宿主 `/version` 读来、异步到位后
+才画上去」这件事要把真实组件挂起来才能证明。`tools/version-badge.mjs` 用同一套 jsdom + React
+把 `client.js` 挂成三处，断言都出现 `package.json` 里的版本（宿主的 `/version` 用替身返回它）：
+
+```powershell
+node <插件目录>\tools\version-badge.mjs [插件目录]
+```
+
+| 位置 | 断言 |
+| --- | --- |
+| 插件首页标题旁（`main:meeting-room`） | 「会议管理」后出现 `v<版本>` |
+| 右侧面板页签（`sidebar.right.pane.tab.title`） | 「会议记录」后出现 `v<版本>` |
+| 左侧菜单行文字（`sidebar.panellist` 的 label thunk） | 投影文字里带 `v<版本>` |
+
+任一不成立退出码为 1。三处都读同一个 `installedVersion` 缓存，客户端不写死版本号——所以
+升级后即便页面没刷新，显示的也是宿主真实的版本，而不是一个不存在的号。
+
 ---
 
 ## 二、手动功能清单

@@ -647,6 +647,16 @@ check('采集期间向宿主报到，页面离开时交还录音', clientSource.
 check('麦克风打不开时交还刚开的会议，不在别的会议录音时盲目开始',
   clientSource.includes("post('/release', { meetingId: created.meetingId })")
   && clientSource.includes("t('anotherMeetingRecording')") && clientSource.includes('busyWindow'))
+// 插件要在界面上自报「装的是哪个版本」：菜单行、右侧页签、插件首页共用宿主 /version，
+// 客户端不写死版本号（否则升级后页面会说自己是个不存在的版本）。
+check('菜单行 / 页签 / 插件首页都能看到版本号，且读的是宿主 /version',
+  clientSource.includes('const installedVersion = {')
+  && clientSource.includes("get('/version')")
+  && clientSource.includes('function loadVersion')
+  && clientSource.includes('function useInstalledVersion')
+  && clientSource.includes('styles.tabVersion') && clientSource.includes('styles.hubVersion')
+  && clientSource.includes('label: () => (installedVersion.text')
+  && clientSource.includes('void loadVersion()'))
 // 每场新会议从 S1 重新认人：上一场的发言人库不能拿来匹配这一场的人。
 check('每场新会议开始时清空上一场的发言人库', (await fs.readFile(join(here, 'host-routes.js'), 'utf8')).includes('resetSpeakerGallery()')
   && (await fs.readFile(join(here, 'speaker-worker.js'), 'utf8')).includes('request.reset === true')

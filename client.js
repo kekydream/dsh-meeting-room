@@ -1322,6 +1322,12 @@ registerProcessor('meeting-capture', MeetingCapture)
       toasts: { position: 'fixed', right: '16px', bottom: '16px', zIndex: 4000, display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: 'min(420px, 80vw)' },
       toastCard: { padding: '8px 12px', borderRadius: '8px', fontSize: '12px', cursor: 'pointer', boxShadow: '0 8px 24px rgba(0,0,0,0.3)' },
       hubTitle: { margin: 0, fontSize: '18px', fontWeight: 600 },
+      /**
+       * The installed version, shown beside the plugin's name and in its tab chip. Deliberately
+       * quiet: it answers "which build is this?" without competing with the page's own title.
+       */
+      hubVersion: { marginLeft: '8px', fontSize: '11px', fontWeight: 400, opacity: 0.55, fontVariantNumeric: 'tabular-nums' },
+      tabVersion: { marginLeft: '6px', fontSize: '10px', fontWeight: 400, opacity: 0.6, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       /** A day/week/month heading above one group of records. */
       groupHead: { fontSize: '11px', fontWeight: 600, opacity: 0.7, padding: '6px 8px 2px', letterSpacing: '0.02em' },
       /** One meeting in the management page: fixed columns, so the rows line up. */
@@ -2293,6 +2299,58 @@ registerProcessor('meeting-capture', MeetingCapture)
       }
       if (!response.ok) throw requestFailure(value, response)
       return value
+    }
+
+    /**
+     * The version actually installed, as the host reports it.
+     *
+     * The client bundle carries no version of its own: `client.js` and the host half are loaded
+     * from whatever build is installed, and after an upgrade a stale page can be paired with a
+     * fresh host. So the number shown anywhere in the UI is read from `/version` — the same
+     * answer the About dialog gives — rather than duplicated in this file where it would drift
+     * from `package.json` on the first version bump.
+     *
+     * It is fetched once and shared: the menu row, the tab chip and the About dialog all read
+     * the same value, and a second caller joins the request already in flight.
+     */
+    const installedVersion = { text: '', request: null }
+
+    /**
+     * Read the installed version once.
+     * @returns the version text, or an empty string when the host could not answer.
+     */
+    function loadVersion() {
+      if (installedVersion.text !== '') return Promise.resolve(installedVersion.text)
+      if (installedVersion.request !== null) return installedVersion.request
+      installedVersion.request = get('/version')
+        .then((value) => {
+          if (value !== null && typeof value === 'object' && typeof value.version === 'string') {
+            installedVersion.text = value.version
+          }
+          return installedVersion.text
+        })
+        .catch(() => '')
+        .finally(() => { installedVersion.request = null })
+      return installedVersion.request
+    }
+
+    /**
+     * Version text for a component that must re-render when it arrives.
+     *
+     * The shell projects a slot label on every render, so a label thunk can read
+     * `installedVersion.text` directly; anything that renders its own node needs state, because
+     * nothing else would tell it the promise resolved.
+     * @returns the version, or an empty string while it is still unknown.
+     */
+    function useInstalledVersion() {
+      const [text, setText] = React.useState(installedVersion.text)
+      React.useEffect(() => {
+        if (installedVersion.text !== '') { setText(installedVersion.text); return undefined }
+        let live = true
+        void loadVersion().then((value) => { if (live && typeof value === 'string') setText(value) })
+        return () => { live = false }
+      }, [])
+      return text
     }
 
     /** Priorities a task may carry, in the order the picker shows them. */
@@ -6315,13 +6373,25 @@ function periodBucketOf(startedAt, unit) {
     }
 
     /**
-     * Show the tab's title from the sidebar registry.
+     * Show the tab's title from the sidebar registry, with the installed version beside it.
+     *
+     * The tab chip is the one place the plugin is identified on screen without opening it, so
+     * it is where "which build am I running?" is answerable at a glance: after an upgrade it
+     * is the fastest way to tell a stale page from a fresh install.
      * @param props - Framework-bound tab identity.
-     * @returns the tab title.
+     * @returns the tab title and its version tag.
      */
     function MeetingTabTitle(props) {
       const tab = props.useTabInfo()
-      return h(React.Fragment, null, tab.tab.title)
+      const version = useInstalledVersion()
+      return h(React.Fragment, null, [
+        h('span', { key: 'title' }, tab.tab.title),
+        version === '' ? null : h('span', {
+          key: 'version',
+          style: styles.tabVersion,
+          title: `dsh-meeting-room ${version}`,
+        }, `v${version}`),
+      ])
     }
 
     /**
@@ -7157,6 +7227,9 @@ function periodBucketOf(startedAt, unit) {
      */
     function MeetingHubPage(props) {
       const t = props.t
+      // The plugin's own page is where someone lands after clicking its menu row: the version
+      // belongs here, read from the host so it can never disagree with what is installed.
+      const version = useInstalledVersion()
       const [records, setRecords] = React.useState([])
       // The hub used to read the newest 200 and silently stop there; the host caps at 200,
       // so an older archive needs explicit pages (§5.2).
@@ -7900,7 +7973,14 @@ function periodBucketOf(startedAt, unit) {
       ])
 
       return h(Boundary, null, h('section', { style: styles.hub }, [
-        h('h1', { key: 'title', style: styles.hubTitle }, t('hubTitle')),
+        h('h1', { key: 'title', style: styles.hubTitle }, [
+          h('span', { key: 'name' }, t('hubTitle')),
+          version === '' ? null : h('span', {
+            key: 'version',
+            style: styles.hubVersion,
+            title: `dsh-meeting-room ${version}`,
+          }, `v${version}`),
+        ]),
         h('p', { key: 'intro', style: styles.subtitle }, t('hubIntro')),
         h('div', { key: 'status', className: 'mr-card' }, [
           h('div', { key: 'line', style: styles.label }, t('hubCurrent')),
@@ -8586,6 +8666,9 @@ function periodBucketOf(startedAt, unit) {
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'meeting-room: dictionaries')
         const t = ctx.locale.bind(NS)
+        // Read the installed version as soon as the half loads: the menu row's label thunk and
+        // the tab chip both consult it, and the About dialog reuses the same answer.
+        void loadVersion()
 
         /**
          * Resolve the shared layout store product (state plus actions). The store seat
@@ -9009,7 +9092,10 @@ function periodBucketOf(startedAt, unit) {
           }),
         }, MeetingHubPage))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS, label: () => t('hubTitle'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS,
+          // The row's projection text (and its tooltip): the version rides along so the plugin
+          // can be identified as a specific build from the menu itself, not only from About.
+          label: () => (installedVersion.text === '' ? t('hubTitle') : `${t('hubTitle')} · v${installedVersion.text}`),
         }, MeetingPanelIcon))
         try {
           ctx.slots.inject('plugins.bundle.activation', () => ctx.slots.register({ name: 'plugins.bundle.activation', key: 'dsh-meeting-room', locale: NS }, SetupNotice))
