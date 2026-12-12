@@ -679,6 +679,20 @@ check('面板有采集健康巡检与提问卡，并能不重开会议地换设�
   && clientSource.includes('healthDead') && clientSource.includes('healthNoText'))
 check('采集健康计数随心跳报到宿主，且提示只在录到文字后撤下', clientSource.includes('function captureSnapshot')
   && clientSource.includes('recorder.levelHost') && clientSource.includes("t('healthRecovered')"))
+// 用户反馈：「2 分钟太长，要 30 秒」，以及「录到别的对话里就看不到提示」。判据改成 30 秒一个窗口
+// （整场累计会被开头一声爆音糊住，中途失效发现不了），提示要出现在任何对话里。
+check('采集判据是 30 秒一个窗口，而不是整场累计', clientSource.includes('windowMs: 30 * 1000,')
+  && clientSource.includes('function windowVerdict') && clientSource.includes('function startWindow')
+  && clientSource.includes('WINDOW_REASONS') && clientSource.includes('life.windowPeak')
+  && clientSource.includes('life.windowVoiceMs') && !clientSource.includes('healthDeadline'))
+check('别的对话里也看得到采集异常：标题栏按钮变色，面板指明是哪一场',
+  clientSource.includes('styles.headerAlert') && clientSource.includes("t('healthShort')")
+  && clientSource.includes('const foreignCapture') && clientSource.includes("t('healthElsewhere')")
+  && clientSource.includes('goToFailingCapture') && clientSource.includes('reveal: (sessionId)'))
+check('答过的问题不再追问，但状态行留一行可点的提醒，角落提示不再自己消失',
+  clientSource.includes('const snoozeHealth') && clientSource.includes('const reopenHealth')
+  && clientSource.includes('styles.quietLine') && clientSource.includes("{ sticky: true })")
+  && clientSource.includes('CAPTURE_HEALTH.snoozeMs'))
 check('整理循环要求把采集异常转达给用户', scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('采集：')
   && scribeSkillEarly.MEETING_SCRIBE_SKILL.content.includes('重新获取麦克风')
   && scribeSkillEarly.SCRIBE_REMINDER_PROMPT.includes('采集：'))
@@ -701,7 +715,8 @@ check('面板报来的采集计数被记下，只收白名单字段',
 // 这份报告描述的是「某个页面此刻握着的那个设备」，重启后不该被恢复成一场「有输入问题」的会议。
 check('采集健康报告不落盘', !persistence.recordOf(healthMeeting).includes('captureHealth'))
 check('采集健康相关的界面文案中英文都齐全',
-  ['meterHint', 'stopNoTranscript', 'healthChecklist', 'healthReacquire', 'healthAsk', 'healthRecovered', 'healthDead', 'healthNoText']
+  ['meterHint', 'stopNoTranscript', 'healthChecklist', 'healthReacquire', 'healthAsk', 'healthRecovered', 'healthDead', 'healthNoText',
+    'healthQuietHint', 'healthElsewhere', 'healthGoThere', 'healthShort']
     .every((key) => clientSource.split(`${key}:`).length - 1 >= 2))
 const healthStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
 check('meeting_session 把面板报来的采集异常转达出来',
@@ -709,11 +724,20 @@ check('meeting_session 把面板报来的采集异常转达出来',
 await call('/alive', { meetingId: healthMeeting.id, health: { blocks: 'abc', peak: null, reason: 42 } }, 'POST')
 check('非法的采集计数被夹成数字、未知原因被丢弃', healthMeeting.captureHealth.blocks === 0
   && healthMeeting.captureHealth.peak === 0 && healthMeeting.captureHealth.reason === '')
+// 面板在、并且判定输入正常：宿主以面板为准，不因为「开头几十秒还没人说话」就误报 0 段。
+healthMeeting.audioBytes = 3200
+const trustedStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('面板报告输入正常时，宿主如实说明并保持安静', trustedStatus.includes('录音输入：正常')
+  && !trustedStatus.includes('采集：⚠'))
+healthMeeting.audioBytes = 0
 // 面板没开着（或页面在别的标签页）：宿主只凭录音文件与实录自己判断。
 delete healthMeeting.captureHealth
-healthMeeting.startedAt = Date.now() - 130_000
+healthMeeting.startedAt = Date.now() - 29_000
+const earlyStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
+check('刚开录不到 30 秒时宿主不急着下结论', !earlyStatus.includes('采集：⚠'))
+healthMeeting.startedAt = Date.now() - 31_000
 const deadStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)
-check('没有面板报告时，宿主自己发现「2 分钟录音文件仍是 0 字节」',
+check('没有面板报告时，宿主自己发现「30 秒录音文件仍是 0 字节」',
   deadStatus.includes('0 字节') && deadStatus.includes('确认这场会议是否已经开始'))
 healthMeeting.audioBytes = 3200
 const noTextStatus = tools.meetingSession({ action: 'status' }, healthAgent, ctx)

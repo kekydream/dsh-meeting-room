@@ -174,6 +174,13 @@ const CAPTURE_REASON_TEXT = {
 }
 
 /**
+ * How long a recording may run before the host, left to its own files, calls an empty one
+ * out. It matches the panel's judgement window: thirty seconds without a single byte or a
+ * single cue is worth a question, where a quiet opening minute is not.
+ */
+const CAPTURE_WARN_SECONDS = 30
+
+/**
  * The label for one kind, for text a person reads or the picker searches.
  * @param kind - meeting kind.
  * @returns the label; an unknown kind reads as 通用.
@@ -1997,9 +2004,9 @@ export async function readTranscript(args, exec) {
  * This is the host's own answer to "the meeting is running but nothing is being recorded",
  * and it deliberately does not depend on the browser panel: the panel reports its counters on
  * the heartbeat (`/alive`), but a panel that was closed — or a page that is on another screen —
- * still leaves two facts here. A writer with zero bytes after two minutes means no audio ever
- * arrived; a meeting with plenty of recorded seconds and no cue at all means audio arrived and
- * the recogniser produced nothing. Both are the silent failure this check exists for.
+ * still leaves two facts here. A writer with zero bytes after thirty seconds means no audio
+ * ever arrived; a meeting with plenty of recorded seconds and no cue at all means audio arrived
+ * and the recogniser produced nothing. Both are the silent failure this check exists for.
  * @param meeting - Meeting record.
  * @param recording - Whether a capture is attached right now.
  * @param now - Current time, for tests.
@@ -2015,13 +2022,24 @@ function captureWarnings(meeting, recording, now = Date.now()) {
   // the heartbeat interval has been superseded (or the panel is gone), so it is not repeated.
   const fresh = health !== undefined && health !== null && typeof health.at === 'number' && now - health.at < 30_000
   if (recording) {
-    if (fresh && typeof health.reason === 'string' && health.reason !== '') {
+    const reported = fresh && typeof health.reason === 'string' && health.reason !== ''
+    if (reported) {
       const what = CAPTURE_REASON_TEXT[health.reason] ?? '面板报告采集异常'
       lines.push(`采集：⚠ ${what}（已录 ${clockOf(elapsed)}，峰值 ${typeof health.peak === 'number' ? health.peak : 0}）`)
-    } else if (audioBytes === 0 && elapsed >= 120) {
+    }
+    if (audioBytes === 0 && elapsed >= CAPTURE_WARN_SECONDS) {
+      // A hard fact whatever any panel says: nothing has reached the file.
       lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，录音文件仍是 0 字节——没有收到任何音频。`)
-    } else if (meeting.segments.length === 0 && elapsed >= 120) {
+    } else if (!fresh && meeting.segments.length === 0 && elapsed >= CAPTURE_WARN_SECONDS) {
+      // No panel report to trust, so the file itself has to speak.
       lines.push(`采集：⚠ 已录 ${clockOf(elapsed)}，实录 0 段——有音频，但没有识别出文字。`)
+    } else if (fresh && !reported) {
+      // The panel judged its last window and found nothing wrong: say so, with the numbers, so
+      // an empty transcript in a quiet opening minute is not mistaken for a dead microphone.
+      const voice = typeof health.voiceMs === 'number' ? (health.voiceMs / 1000).toFixed(1) : '0'
+      const cues = typeof health.cues === 'number' ? health.cues : 0
+      const textCues = typeof health.textCues === 'number' ? health.textCues : 0
+      lines.push(`录音输入：正常（已录 ${clockOf(elapsed)}；最近 30 秒：人声 ${voice} 秒，识别 ${textCues}/${cues} 段有文字）`)
     }
   } else if (audioBytes > 0 && meeting.segments.length === 0) {
     // A finished meeting may legitimately hold no speech (nobody talked), so this is worded
@@ -2106,7 +2124,8 @@ export function meetingSession(args, exec, ctx) {
       + '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
       + '随后在几秒内开始录音（浏览器第一次会询问麦克风权限）。'
       + '若十几秒后仍未开始，请在面板点「开始记录」。'
-      + '开始 2 分钟内若一直没有有效音频、或一直识别不到文字，面板会自己弹出提示卡让用户确认会议是否已经开始，并给出一份麦克风排查清单。'
+      + '录音开始 30 秒后若一直没有有效音频、或识别不到文字（之后每 30 秒检查一次），面板会弹出提示卡让用户确认会议是否已经开始，'
+      + '并给出麦克风排查清单；标题栏的「会议记录」按钮同时变成红色的「录音异常」，在别的对话里也能看到。'
   } else if (action !== 'status') {
     return `未知的 action：${action}。可用 create、record 或 status。`
   }
