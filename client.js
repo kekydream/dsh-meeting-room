@@ -436,6 +436,15 @@ registerProcessor('meeting-capture', MeetingCapture)
       inkFixPinyin: '术语订正需要的组件也没有安装，同一条命令会一并修复；在此之前术语表只按字面替换。',
       copyFixCommand: '复制命令',
       inkCommandCopied: '命令已复制',
+      inkManualTitle: '或者手动安装：',
+      inkInstallAction: '安装缺少的组件',
+      inkInstallHint: '需要联网，安装后占用约 200 MB 磁盘空间，通常要几分钟。安装期间可以做别的事，这个面板会显示进度。',
+      inkInstalling: '正在安装…',
+      inkInstallElapsed: '已等待',
+      inkInstallDone: '缺少的组件已经安装，手写识别现在可以用了。',
+      inkInstallRestartNote: '术语订正的拼音组件要重启 Harness 之后才生效。',
+      inkInstallFailed: '自动安装没有成功，可以按下面的命令手动安装。',
+      inkInstallStillMissing: '组件已经安装，但手写识别仍然提示缺少组件。请重启 Harness 后再试。',
       inkLasso: '圈选',
       clearEntry: '清除',
       inkLassoHint: '轻点一个字即可选中；长按画布可直接开始圈选',
@@ -911,6 +920,15 @@ registerProcessor('meeting-capture', MeetingCapture)
       inkFixPinyin: 'The term-correction component is missing as well; the same command installs both. Until then the terminology list only replaces exact words.',
       copyFixCommand: 'Copy command',
       inkCommandCopied: 'Command copied',
+      inkManualTitle: 'Or install by hand:',
+      inkInstallAction: 'Install the missing components',
+      inkInstallHint: 'Needs a network connection and takes about 200 MB of disk space once installed; this usually takes a few minutes. You can do other things meanwhile; this panel shows the progress.',
+      inkInstalling: 'Installing…',
+      inkInstallElapsed: 'waiting',
+      inkInstallDone: 'The missing components are installed; handwriting recognition is available now.',
+      inkInstallRestartNote: 'The pinyin component for term correction takes effect after Harness is restarted.',
+      inkInstallFailed: 'Automatic installation did not succeed; you can still install by hand with the command below.',
+      inkInstallStillMissing: 'The components were installed, but handwriting recognition still reports a missing component. Restart Harness and try again.',
       inkLasso: 'Lasso',
       clearEntry: 'Clear',
       inkLassoHint: 'Tap a character to select it; long-press the pad to start a lasso',
@@ -7109,6 +7127,90 @@ function periodBucketOf(startedAt, unit) {
     const CHUNK_STRIDE = 252
 
     /**
+     * Install the plugin's missing components with one click.
+     *
+     * The host runs its own package manager in the plugin's own directory and keeps the
+     * output; this follows that installation to its end and reports what happened. The
+     * manual command stays on screen beside it, for a machine where the automatic way is
+     * refused (no package manager, no network).
+     * @param props - Localized copy, plus `onInstalled`, called once an installation finished
+     *   successfully.
+     */
+    function DependencyInstallButton(props) {
+      const t = props.t
+      /** `idle`, `running`, `done` or `failed`. */
+      const [status, setStatus] = React.useState('idle')
+      const [detail, setDetail] = React.useState('')
+      const [lastLine, setLastLine] = React.useState('')
+      const [elapsed, setElapsed] = React.useState('')
+      let announced = false
+      /** Follow the running installation until it ends; the host is the only one that knows. */
+      const follow = async () => {
+        for (;;) {
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          let value
+          try {
+            value = await get('/dependencies/install')
+          } catch {
+            // The host is restarting: the next click or the next opening of the pad resumes.
+            return
+          }
+          const lines = Array.isArray(value.lines) ? value.lines : []
+          setLastLine(lines.length === 0 ? '' : lines[lines.length - 1])
+          if (typeof value.startedAt === 'number' && value.startedAt > 0) {
+            setElapsed(`${t('inkInstallElapsed')} ${Math.max(0, Math.round((Date.now() - value.startedAt) / 1000))}s`)
+          }
+          if (value.running === true) continue
+          if (value.ok === true) {
+            setStatus('done')
+            // `onInstalled` is the caller's to run once: a remount must not repeat its effect.
+            if (!announced) { announced = true; props.onInstalled() }
+          } else {
+            setStatus('failed')
+            setDetail(typeof value.error === 'string' ? value.error : '')
+          }
+          return
+        }
+      }
+      // An installation started before this pad was opened (or reopened) is followed to its end.
+      React.useEffect(() => {
+        let live = true
+        void get('/dependencies/install').then(
+          (value) => { if (live && value.running === true) { setStatus('running'); void follow() } },
+          () => undefined,
+        )
+        return () => { live = false }
+      }, [])
+      const start = async () => {
+        setStatus('running')
+        setDetail('')
+        setLastLine('')
+        try {
+          const value = await post('/dependencies/install', {})
+          if (value.running === true) void follow()
+        } catch (failure) {
+          setStatus('failed')
+          setDetail(failure instanceof Error ? failure.message : String(failure))
+        }
+      }
+      return h('div', { style: styles.fieldBlock }, [
+        h('div', { key: 'row', style: styles.row }, [
+          h(Btn, {
+            key: 'install',
+            type: 'button',
+            style: styles.buttonActive,
+            disabled: status === 'running' || status === 'done',
+            onClick: () => { void start() },
+          }, t('inkInstallAction')),
+          status === 'running' ? h('span', { key: 'progress', style: styles.status }, `${t('inkInstalling')} ${elapsed}`) : null,
+        ]),
+        status === 'idle' ? h('span', { key: 'hint', style: styles.healthList }, t('inkInstallHint')) : null,
+        status === 'running' && lastLine !== '' ? h('code', { key: 'line', style: styles.command }, lastLine) : null,
+        status === 'failed' ? h('span', { key: 'failed', style: styles.error }, `${t('inkInstallFailed')}${detail === '' ? '' : ` ${detail}`}`) : null,
+      ])
+    }
+
+    /**
      * How to install what a linked checkout lacks: the directory, the command, and a button
      * that copies both. Shared by the handwriting pad and the setup notice, so the fix reads
      * the same wherever the missing component is reported.
@@ -7165,24 +7267,32 @@ function periodBucketOf(startedAt, unit) {
        */
       const [problem, setProblem] = React.useState(null)
       const recognizeDisabled = problem !== null
-      React.useEffect(() => {
-        let live = true
-        void get('/handwriting').then(
-          (value) => {
-            if (!live || typeof value.missing !== 'string' || value.missing === '') return
+      /** What became true after the install button ran: the confirmation, or why it did not help. */
+      const [afterInstall, setAfterInstall] = React.useState('')
+      /**
+       * Ask the host again whether handwriting can run. Called when the pad opens and again
+       * after the install button has finished: the component may have arrived in between.
+       */
+      const checkHandwriting = React.useCallback(async () => {
+        try {
+          const value = await get('/handwriting')
+          if (typeof value.missing === 'string' && value.missing !== '') {
             setProblem({
               message: typeof value.message === 'string' ? value.message : '',
               fix: typeof value.fix === 'string' && value.fix !== '' ? value.fix : 'pnpm install',
               directory: typeof value.directory === 'string' ? value.directory : '',
               pinyinMissing: value.pinyinMissing === true,
             })
-          },
-          () => {
-            // The route is missing or the host is restarting: recognition reports its own error.
-          },
-        )
-        return () => { live = false }
+            return false
+          }
+          setProblem(null)
+          return true
+        } catch {
+          // The route is missing or the host is restarting: recognition reports its own error.
+          return false
+        }
       }, [])
+      React.useEffect(() => { void checkHandwriting() }, [checkHandwriting])
 
       /** Stroke width for one pressure sample; the range stays legible for a mouse too. */
       const widthOf = (pressure) => 1.2 + 3.4 * pressure
@@ -7603,11 +7713,26 @@ function periodBucketOf(startedAt, unit) {
       return h('div', { style: styles.player }, [
         // A missing component is stated up front, with the fix: the person can still write
         // and save a picture, and knows why "recognize" is switched off.
-        problem === null ? null : h('div', { key: 'unavailable', role: 'status', style: styles.healthCard }, [
+        problem === null ? (afterInstall === '' ? null : h('div', { key: 'installed', role: 'status', style: styles.healthCard }, [
+          h('span', { key: 'text', style: styles.healthAsk }, afterInstall),
+        ])) : h('div', { key: 'unavailable', role: 'status', style: styles.healthCard }, [
           h('span', { key: 'title', style: styles.healthTitle }, t('inkUnavailableTitle')),
           h('span', { key: 'still', style: styles.healthAsk }, t('inkUnavailableStill')),
           h('span', { key: 'why', style: styles.healthList }, problem.message),
           h('span', { key: 'how', style: styles.healthTitle }, t('inkFixTitle')),
+          h(DependencyInstallButton, {
+            key: 'install',
+            t,
+            onInstalled: () => {
+              void (async () => {
+                // The component may have arrived in between: ask the host again rather than assume.
+                const ready = await checkHandwriting()
+                if (ready) { setProblem(null); setAfterInstall(`${t('inkInstallDone')} ${t('inkInstallRestartNote')}`) } else setAfterInstall(t('inkInstallStillMissing'))
+              })()
+            },
+          }),
+          afterInstall === '' ? null : h('span', { key: 'after', style: styles.error }, afterInstall),
+          h('span', { key: 'manual', style: styles.healthTitle }, t('inkManualTitle')),
           h(DependencyFix, { key: 'fix', t, directory: problem.directory, fix: problem.fix }),
           problem.pinyinMissing ? h('span', { key: 'pinyin', style: styles.healthList }, t('inkFixPinyin')) : null,
         ]),
@@ -9256,6 +9381,8 @@ function periodBucketOf(startedAt, unit) {
         status,
         fixCommand === '' ? null : h('div', { key: 'fix', style: styles.fieldBlock }, [
           h('span', { key: 'title', style: styles.healthTitle }, props.t('inkFixTitle')),
+          h(DependencyInstallButton, { key: 'install', t: props.t, onInstalled: () => { void prepare() } }),
+          h('span', { key: 'manual', style: styles.healthTitle }, props.t('inkManualTitle')),
           h(DependencyFix, { key: 'steps', t: props.t, directory: fixDirectory, fix: fixCommand }),
         ]),
         h('div', { style: styles.setupFoot }, [

@@ -991,6 +991,20 @@ async function armSpeech(ctx, speech) {
 // ---------------------------------------------------------------------------
 
 /**
+ * The first place the pinyin helper is looked up: beside this plugin, which is where an
+ * installed copy of it lives. Tests replace it to reproduce a checkout with nothing installed.
+ */
+let pinyinBesidePlugin = () => createRequire(import.meta.url).resolve('pinyin-pro')
+
+/**
+ * Replace the lookup beside the plugin. For tests only.
+ * @param lookup - The lookup to use, or null to restore the real one.
+ */
+export function setPinyinBesidePluginLookup(lookup) {
+  pinyinBesidePlugin = lookup ?? (() => createRequire(import.meta.url).resolve('pinyin-pro'))
+}
+
+/**
  * Where the pinyin helper could be loaded from, in order: beside this plugin, then the
  * profile directory. A linked checkout has no install of its own, so the profile copy is
  * the one that can still hold it.
@@ -1000,7 +1014,7 @@ async function armSpeech(ctx, speech) {
 function pinyinCandidates(ctx) {
   const candidates = []
   try {
-    candidates.push(createRequire(import.meta.url).resolve('pinyin-pro'))
+    candidates.push(pinyinBesidePlugin())
   } catch {
     // Not installed beside this plugin; the profile path below may still hold it.
   }

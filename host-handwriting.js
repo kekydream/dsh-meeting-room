@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile, rm, stat, rename } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -130,6 +131,21 @@ export async function ensureHandwritingAssets(ctx) {
 }
 
 /**
+ * The first place the runtime is looked up: beside this plugin, which is where an installed
+ * copy of it lives. The capture harness and the smoke suite replace it to reproduce a
+ * checkout that has nothing installed, even on a machine where it has.
+ */
+let runtimeBesidePlugin = () => createRequire(import.meta.url).resolve('onnxruntime-node')
+
+/**
+ * Replace the lookup beside the plugin. For tests only.
+ * @param lookup - The lookup to use, or null to restore the real one.
+ */
+export function setRuntimeBesidePluginLookup(lookup) {
+  runtimeBesidePlugin = lookup ?? (() => createRequire(import.meta.url).resolve('onnxruntime-node'))
+}
+
+/**
  * Resolve the ONNX runtime entry.
  *
  * A `peerDependencies` declaration only routes a bare specifier to an entry that exists in
@@ -145,7 +161,7 @@ export async function ensureHandwritingAssets(ctx) {
 export function resolveOnnxRuntime(ctx) {
   const errors = []
   try {
-    return createRequire(import.meta.url).resolve('onnxruntime-node')
+    return runtimeBesidePlugin()
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
   }
@@ -186,9 +202,22 @@ export const DEPENDENCY_FIX = 'pnpm install'
  * @returns `{ missing, message, fix, directory }` when a component is missing, else null.
  */
 export function handwritingDependencyProblem(ctx) {
-  if (handwritingWorker !== null || handwritingState.modulePath !== '') return null
+  if (handwritingWorker !== null) return null
+  // The path recorded earlier can stop existing: the components were removed under a running
+  // host (the pad was open, then the install was undone to try the button). Look again then.
+  if (handwritingState.modulePath !== '' && existsSync(handwritingState.modulePath)) return null
+  handwritingState.modulePath = ''
   try {
     handwritingState.modulePath = resolveOnnxRuntime(ctx)
+    // The component arrived since the last answer (the pad's install button, or a manual
+    // install): the earlier "missing" verdict must not keep the pad saying it is unavailable.
+    if (handwritingState.missing !== '') {
+      handwritingState.missing = ''
+      handwritingState.fix = ''
+      handwritingState.directory = ''
+      handwritingState.message = ''
+      if (handwritingState.phase === 'failed') handwritingState.phase = 'unprepared'
+    }
     return null
   } catch (error) {
     if (error?.code !== 'missing-dependency') throw error
@@ -212,7 +241,8 @@ export function handwritingDependencyProblem(ctx) {
  */
 export function ensureHandwritingWorker(ctx) {
   if (handwritingWorker !== null) return handwritingWorker
-  if (handwritingState.modulePath === '') {
+  // Resolve again when nothing was recorded, or when what was recorded has been removed.
+  if (handwritingState.modulePath === '' || !existsSync(handwritingState.modulePath)) {
     handwritingState.modulePath = resolveOnnxRuntime(ctx)
   }
   const directory = handwritingDirectory()

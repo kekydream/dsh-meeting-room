@@ -55,6 +55,7 @@ import {
 import { speakerState, prepareSpeakers, labelCue, relabelFromRecording, noteSpeakerLabel, retireSpeakerWorker, resetSpeakerGallery } from './host-speaker.js'
 import { meetingForSession, captureIsLive, staleCaptures } from './host-sessions.js'
 import { handwritingState, recognizeHandwriting, prepareHandwriting, handwritingDependencyProblem } from './host-handwriting.js'
+import { dependencyInstallState, startDependencyInstall } from './host-dependencies.js'
 import { flushMeetings, meetingIsEmpty } from './host-persistence.js'
 import { packageMeeting, importPackage } from './host-package.js'
 import { modelState, installModel, importModel, activateModel, removeModel } from './host-models.js'
@@ -1859,6 +1860,20 @@ export function createHandler(ctx) {
           pixelsBase64: body.pixelsBase64,
         })
         sendJson(res, 200, { text, phase: handwritingState.phase })
+        return
+      }
+
+      if (method === 'POST' && route === '/dependencies/install') {
+        // The pad's button. Starts the installation of this plugin's own declared
+        // dependencies in its own directory, and reports the running state at once; the
+        // panel follows it through the GET below. A second click while one runs changes
+        // nothing and reports the same installation.
+        sendJson(res, 200, startDependencyInstall(ctx))
+        return
+      }
+
+      if (method === 'GET' && route === '/dependencies/install') {
+        sendJson(res, 200, dependencyInstallState())
         return
       }
 

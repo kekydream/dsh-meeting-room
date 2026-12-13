@@ -658,6 +658,10 @@ check('发言人模型与手写模型的下载都有超时，不会无限挂着'
 // 以前唯一的迹象是写完字点「识别为文字」后一句英文的「Cannot find module 'onnxruntime-node'」。
 // 现在打开手写面板就知道：缺什么、为什么、执行什么命令，识别按钮同时停用。
 const handwritingModule = await import(`${plugin}/host-handwriting.js`)
+// 这台机器可能已经在插件目录里装了依赖（点过安装按钮，或手动执行过 pnpm install）。
+// 让「插件目录旁边」这一次查找落空，下面的测试才能稳定复现缺少依赖的状态。
+handwritingModule.setRuntimeBesidePluginLookup(() => { throw new Error('not installed beside this plugin (smoke)') })
+tools.setPinyinBesidePluginLookup(() => { throw new Error('not installed beside this plugin (smoke)') })
 let missingRuntime = null
 try { handwritingModule.resolveOnnxRuntime(ctx) } catch (error) { missingRuntime = error }
 check('缺少 onnxruntime-node 时给出中文说明、修复命令和插件目录，而不是英文的找不到模块',
@@ -687,11 +691,75 @@ const completeProblem = handwritingModule.handwritingDependencyProblem({
 })
 check('组件齐全时依赖检查返回空，不打扰任何人', completeProblem === null
   && handwritingModule.handwritingState.modulePath === join(runtimeDir, 'index.js'))
+check('组件装好之后，之前「缺少组件」的结论被撤掉', handwritingModule.handwritingState.missing === ''
+  && handwritingModule.handwritingState.phase === 'unprepared' && handwritingModule.handwritingState.message === '')
 Object.assign(handwritingModule.handwritingState, { phase: 'unprepared', message: '', missing: '', fix: '', directory: '', modulePath: '' })
+handwritingModule.setRuntimeBesidePluginLookup(null)
+tools.setPinyinBesidePluginLookup(null)
 check('手写面板一打开就检查依赖、显示修复步骤并停用识别按钮', clientSource.includes("get('/handwriting')")
   && clientSource.includes('function DependencyFix') && clientSource.includes("t('inkUnavailableTitle')")
   && clientSource.includes('const recognizeDisabled = problem !== null') && clientSource.includes('styles.command')
   && clientSource.includes("t('inkFixPinyin')"))
+
+// 一键安装：面板上的按钮让宿主用自己的包管理器，在插件自己的目录里安装它声明的依赖。
+const dependenciesModule = await import(`${plugin}/host-dependencies.js`)
+const fakeLog = join(tmp, 'fake-pnpm.log')
+const fakePnpm = join(tmp, 'fake-pnpm.mjs')
+await fs.writeFile(fakePnpm, [
+  "import { appendFileSync } from 'node:fs'",
+  "appendFileSync(process.env.FAKE_LOG, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n')",
+  "console.log('Progress: resolved 2, downloaded 2, added 2')",
+  "console.error('a warning line')",
+  "process.exit(Number(process.env.FAKE_EXIT ?? '0'))",
+].join('\n'), 'utf8')
+process.env.FAKE_LOG = fakeLog
+const installDir = join(tmp, 'install-target')
+await fs.mkdir(installDir, { recursive: true })
+/** Wait for the one installation this process runs to finish. */
+const settleInstall = async () => {
+  for (let attempt = 0; attempt < 100 && dependenciesModule.dependencyInstall.running; attempt++) await new Promise((resolve) => setTimeout(resolve, 100))
+  return dependenciesModule.dependencyInstallState()
+}
+const installCtx = { logger: ctx.logger, get: () => ({ packageManager: { command: process.execPath, args: ['--expose-internals', fakePnpm], env: { FAKE_PNPM: '1' } } }) }
+delete process.env.FAKE_EXIT
+const startedInstall = dependenciesModule.startDependencyInstall(installCtx, installDir)
+check('点一下就开始安装，并立即回报「进行中」', startedInstall.running === true && startedInstall.startedAt > 0)
+const doneInstall = await settleInstall()
+const fakeCalls = (await fs.readFile(fakeLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+check('安装命令固定不变：启动器给的 pnpm + install，在插件自己的目录里执行', fakeCalls.length === 1
+  && fakeCalls[0].cwd === installDir && fakeCalls[0].args[0] === 'install'
+  && fakeCalls[0].args.includes('--ignore-scripts') && fakeCalls[0].args.includes('--config.auto-install-peers=false')
+  && !fakeCalls[0].args.some((arg) => /^add$|^remove$|^exec$|^dlx$/.test(arg)))
+check('安装成功：记录退出码，输出留给面板显示', doneInstall.ok === true && doneInstall.running === false
+  && doneInstall.exitCode === 0 && doneInstall.error === '' && doneInstall.lines.includes('Progress: resolved 2, downloaded 2, added 2')
+  && doneInstall.lines.includes('a warning line'))
+process.env.FAKE_EXIT = '7'
+dependenciesModule.startDependencyInstall(installCtx, installDir)
+const failedInstall = await settleInstall()
+check('安装失败：用中文说明退出码，并保留输出', failedInstall.ok === false && failedInstall.exitCode === 7
+  && failedInstall.error.includes('退出码 7') && failedInstall.lines.length > 0)
+delete process.env.FAKE_EXIT
+const noPnpm = dependenciesModule.startDependencyInstall({ logger: ctx.logger, get: () => ({ packageManager: { command: join(tmp, 'no-such-runtime.exe'), args: [] } }) }, installDir)
+const noPnpmDone = await settleInstall()
+check('找不到 pnpm 时如实说明，并让人回退到手动命令', noPnpmDone.ok === false && noPnpmDone.error.includes('没有找到可用的 pnpm'))
+check('没有启动器提供的 pnpm 时退回到 PATH 上的 pnpm', JSON.stringify(dependenciesModule.packageManagerInvocation({ get: () => undefined })) === JSON.stringify({ command: 'pnpm', args: [], env: {} }))
+// 两个路由走的是默认目录（插件自己的目录），所以这里把目录指向临时目录，并给路由一个替身的
+// 包管理器：冒烟绝不能对真实的插件目录运行真正的 pnpm。
+dependenciesModule.setDependencyInstallDirectory(installDir)
+try {
+  const installHandler = createHandler({ logger: ctx.logger, get: (name) => (name === 'profileContext' ? { packageManager: installCtx.get('profileContext').packageManager } : undefined) })
+  const installRoute = await call('/dependencies/install', undefined, 'GET', installHandler)
+  const installStarted = await call('/dependencies/install', {}, 'POST', installHandler)
+  check('面板可以读取安装状态，也可以发起安装', installRoute.status === 200 && typeof installRoute.value.running === 'boolean'
+    && installStarted.status === 200 && typeof installStarted.value.startedAt === 'number')
+  await settleInstall()
+} finally {
+  dependenciesModule.setDependencyInstallDirectory(here)
+}
+check('手写面板有一键安装按钮，装完后向宿主复查；手动命令仍然保留', clientSource.includes('function DependencyInstallButton')
+  && clientSource.includes("post('/dependencies/install', {})") && clientSource.includes("get('/dependencies/install')")
+  && clientSource.includes("t('inkInstallAction')") && clientSource.includes("t('inkManualTitle')")
+  && clientSource.includes('h(DependencyFix, { key: \'fix\', t, directory: problem.directory, fix: problem.fix })'))
 // §5.1/§5.2/§5.5 的实际入口：这些名字或调用一旦被改掉，对应功能就会静默消失。
 check('面板标题行含名称、类型与系列导航', clientSource.includes('titlerow') && clientSource.includes('series.prev') && clientSource.includes("saveMeta({ kind"))
 check('四套一键提炼按钮都在', ['distillBriefing', 'distillReview', 'distillWeekly', 'distillMonthly'].every((key) => clientSource.includes(`${key}:`)))

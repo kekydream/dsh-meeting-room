@@ -94,12 +94,15 @@ const hostCtx = {
   get(name) {
     if (name === 'speechToText') return speechService
     if (name === 'pluginManager') return speechManager
-    // The temporary DSH_HOME stands in for the profile directory.
-    if (name === 'profileContext') return { dir: home }
+    // The temporary DSH_HOME stands in for the profile directory. The Desktop launcher also
+    // hands the Host its bundled package manager; `inkmissing` supplies a stand-in for it.
+    if (name === 'profileContext') return { dir: home, packageManager: profileFacts.packageManager }
     if (name === 'sessionController') return { prompt: async () => {} }
     return undefined
   },
 }
+/** The launcher's package manager as the Desktop host would hand it over; absent by default. */
+const profileFacts = { packageManager: undefined }
 const handler = createHandler(hostCtx)
 
 const recordingFor = (sessionId) => [...meetings.values()].find((meeting) => meeting.sessionId === sessionId && meeting.audioHandle !== undefined)
@@ -631,6 +634,12 @@ const scenarios = {
    * 以前唯一的迹象是写完字点「识别为文字」后一句英文的找不到模块。
    */
   async inkmissing() {
+    // 这台机器可能已经在插件目录里装过依赖（点过安装按钮，或手动执行过 pnpm install）。
+    // 让「插件目录旁边」这一次查找落空，这个场景才能稳定复现缺少依赖的状态。
+    const { setRuntimeBesidePluginLookup } = await import(pathToFileURL(join(pluginDir, 'host-handwriting.js')).href)
+    setRuntimeBesidePluginLookup(() => { throw new Error('not installed beside this plugin (harness)') })
+    const { setPinyinBesidePluginLookup } = await import(pathToFileURL(join(pluginDir, 'host-tools.js')).href)
+    setPinyinBesidePluginLookup(() => { throw new Error('not installed beside this plugin (harness)') })
     const page = loadPage()
     sessions.ensureMeetingForSession(hostCtx, { id: 'session-ink', header: { createdAt: Date.now() } })
     const view = await page.mount('session-ink')
@@ -644,6 +653,46 @@ const scenarios = {
     expect(text.includes('术语订正需要的组件也没有安装'), '拼音组件也缺失时一并说明')
     const recognize = buttonByText(view.host, '识别为文字')
     expect(recognize !== undefined && recognize.disabled === true, '缺组件时「识别为文字」按钮停用')
+    // 一键安装：替身的 pnpm 不碰真实的插件目录，只在临时的 profile 目录里放上手写运行库的空壳，
+    // 然后照常输出一行进度并以 0 退出——宿主复查时就能在 profile 目录里解析到它。
+    const fakePnpm = join(home, 'fake-pnpm.mjs')
+    const fakeLog = join(home, 'fake-pnpm.log')
+    await fs.writeFile(fakePnpm, [
+      "import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'",
+      "import { join, dirname } from 'node:path'",
+      "import { fileURLToPath } from 'node:url'",
+      "const here = dirname(fileURLToPath(import.meta.url))",
+      "appendFileSync(join(here, 'fake-pnpm.log'), process.argv.slice(2).join(' ') + '\\n')",
+      "console.log('Progress: resolved 2, downloaded 2, added 2')",
+      "const target = join(here, 'node_modules', 'onnxruntime-node')",
+      "mkdirSync(target, { recursive: true })",
+      "writeFileSync(join(target, 'package.json'), JSON.stringify({ name: 'onnxruntime-node', version: '0.0.0-test', main: 'index.js' }))",
+      "writeFileSync(join(target, 'index.js'), '')",
+    ].join('\n'), 'utf8')
+    profileFacts.packageManager = { command: process.execPath, args: [fakePnpm], env: {} }
+    try {
+      const installButton = buttonByText(view.host, '安装缺少的组件')
+      expect(installButton !== undefined, '说明里有「安装缺少的组件」按钮')
+      const clicked = await click(view.host, '安装缺少的组件')
+      expect(clicked, '点得动「安装缺少的组件」')
+      const installed = await waitFor(() => (view.host.textContent.includes('缺少的组件已经安装') ? true : null), 12000, '装完之后说明换成确认')
+      if (installed !== true) {
+        const start = view.host.textContent.indexOf('修复方法')
+        log('   说明卡片现在显示：', JSON.stringify(view.host.textContent.slice(start, start + 400)))
+      }
+      expect(installed === true, '装完之后：说明卡片换成「已经安装」，并提醒术语订正要重启才生效')
+      expect(view.host.textContent.includes('重启 Harness'), '提醒术语订正的拼音组件要重启才生效')
+      expect(!view.host.textContent.includes('手写识别暂时用不了'), '装完之后「手写识别暂时用不了」的说明消失')
+      expect((await fs.readFile(fakeLog, 'utf8')).trim() === 'install --ignore-scripts --reporter=append-only --config.confirm-modules-purge=false --config.auto-install-peers=false', '按钮执行的是固定的 install 命令')
+      // Nothing is drawn, so the button stays disabled for that reason; what must be gone is
+      // the "unavailable" reason it carried while the component was missing.
+      const after = buttonByText(view.host, '识别为文字')
+      expect(after !== undefined && after.getAttribute('title') !== '手写识别暂时用不了', '装完之后「识别为文字」不再因为缺组件而停用')
+    } finally {
+      profileFacts.packageManager = undefined
+      setRuntimeBesidePluginLookup(null)
+      setPinyinBesidePluginLookup(null)
+    }
     await view.unmount()
   },
 }

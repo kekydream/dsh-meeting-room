@@ -196,7 +196,7 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 | C10 | 语音识别服务缺失时先诊断再准备：组件是否启用、组件行是否加载、profile 里是否有旧版本副本；原因显示在面板上并写入 `speech.log` | 「准备中…」之后无声地回到「未开始」，用户以为是模型没下载（实际是服务没加载） | preview.10 新增（`speechDiagnosis`、`prepareSpeech`、面板 `speechFailureText`；smoke 7f-2 段；复现台 `speechstuck`） | P0 | 小 |
 | C11 | 准备被接受却没有进展时再发起一次；未就绪时定期重读；开始录音的意图按对话保留 30 分钟 | 服务稍后才加载 / 面板关闭后模型下载完却不开始 | preview.10 新增（面板 `rearmed`、每 5 秒重读、`recorder.pendingStart`；复现台 `speechlate`） | P1 | 小 |
 | C12 | 模型下载有超时（发言人 180 秒、手写 300 秒）；发言人准备失败后重新打开面板再试一次 | 连接被挡住时无限挂着；一次网络故障让发言人识别整个进程内都不可用 | preview.10 新增（`AbortSignal.timeout`、面板 `armed < 2`） | P1 | 小 |
-| C13 | 插件自己声明的依赖缺失时，在动笔之前说明缺什么、为什么、在哪个目录执行什么命令，并停用识别按钮 | 目录链接安装时依赖没有装，唯一的迹象是写完字点识别后一句英文的找不到模块 | preview.10 新增（`handwritingDependencyProblem`、`pinyinDependencyProblem`、面板 `DependencyFix`；复现台 `inkmissing`） | P1 | 小 |
+| C13 | 插件自己声明的依赖缺失时，在动笔之前说明缺什么、为什么、在哪个目录执行什么命令，并停用识别按钮；说明里有「安装缺少的组件」按钮，用启动器的 pnpm 在插件目录里执行固定的 install，装完向宿主复查 | 目录链接安装时依赖没有装，唯一的迹象是写完字点识别后一句英文的找不到模块 | preview.10 新增（`handwritingDependencyProblem`、`pinyinDependencyProblem`、`startDependencyInstall`、面板 `DependencyInstallButton` / `DependencyFix`；复现台 `inkmissing`） | P1 | 小 |
 
 ### 3.4 会话与会议状态
 
