@@ -70,6 +70,9 @@ export async function handwritingModelInUse() {
 /** The running handwriting worker, or null. */
 let handwritingWorker = null
 
+/** Longest one origin of a handwriting asset may take, connect and body together. */
+const HANDWRITING_DOWNLOAD_TIMEOUT_MS = 300_000
+
 /**
  * Download any missing handwriting asset, verifying its byte count and digest.
  * @param ctx - Host context, used for logging which origin failed.
@@ -90,7 +93,9 @@ export async function ensureHandwritingAssets(ctx) {
     for (const origin of HANDWRITING_ORIGINS) {
       const part = `${target}.${process.pid}.part`
       try {
-        const response = await fetch(`${origin}${asset.path}`)
+        // The same deadline as the speaker model: an origin that never answers must not
+        // hold the request open forever, and the signal aborts a stalled body as well.
+        const response = await fetch(`${origin}${asset.path}`, { signal: AbortSignal.timeout(HANDWRITING_DOWNLOAD_TIMEOUT_MS) })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const chunks = []
         const hash = createHash('sha256')

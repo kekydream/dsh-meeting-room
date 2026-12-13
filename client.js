@@ -642,6 +642,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       setupPrepareHint: '点「现在下载模型」可提前把发言人模型与手写模型下载到本机；转写模型由「语音输入」在首次转写时下载。',
       speechPrepareHint: '语音识别模型尚未下载。点击「开始下载模型」可提前下载；点击「开始记录」会自动下载，就绪后立即开始录音。',
       speechUnavailableHint: '语音输入功能尚未启用。点击「开始记录」会自动启用语音输入、按需下载语音识别模型，就绪后立即开始录音。',
+      speechNeedsAttention: '语音识别目前用不了，原因见下方提示。按提示处理后点「重试准备」；也可以点「查看详情」打开语音输入的插件页。',
+      speechPrepareFailed: '语音模型准备失败',
+      speechNotStarted: '语音模型准备没有开始',
+      speechRetryAction: '重试准备',
       speechPrepareAction: '开始下载模型',
       speechDownloading: '正在下载语音模型…（可关闭此面板，后台继续）',
       speechPreparing: '正在准备语音识别…',
@@ -1105,6 +1109,10 @@ registerProcessor('meeting-capture', MeetingCapture)
       setupPrepareHint: 'Download the speaker and handwriting models now; the transcription model downloads on first transcription via Voice input.',
       speechPrepareHint: 'The speech recognition model has not been downloaded. Click "Download model now" to prepare it in advance, or click "Start" to download it automatically and begin recording as soon as it is ready.',
       speechUnavailableHint: 'Voice input is not enabled yet. Clicking "Start" enables voice input, downloads the speech model if needed, and begins recording as soon as it is ready.',
+      speechNeedsAttention: 'Speech recognition cannot be used right now; the reason is in the message below. Follow it, then click "Retry". "View details" opens the voice input plugin page.',
+      speechPrepareFailed: 'Preparing the speech model failed',
+      speechNotStarted: 'Preparing the speech model never started',
+      speechRetryAction: 'Retry',
       speechPrepareAction: 'Download model now',
       speechDownloading: 'Downloading the speech model\u2026 (safe to close this panel; it continues in the background)',
       speechPreparing: 'Preparing speech recognition\u2026',
@@ -2635,6 +2643,12 @@ function periodBucketOf(startedAt, unit) {
       /** True while this start came from the agent's /record request, not a person's click. */
       autoStart: false,
       /**
+       * A Start that is waiting for the speech model, as `{ sessionId, at }`: the intent
+       * belongs to the conversation, not to the panel, so it survives the panel being
+       * closed and reopened while the model downloads.
+       */
+      pendingStart: null,
+      /**
        * The live capture's health verdict, or null while the input works (see captureIllness).
        * It lives here so the warning survives a switch to another conversation and back, and
        * so the panel can draw it without reaching into the capture object.
@@ -2898,10 +2912,18 @@ function periodBucketOf(startedAt, unit) {
        * was spent and the person had to click again. Not-ready is the safe default: a click then
        * goes through the prepare chain, which ends in recording either way.
        */
-      const [speech, setSpeech] = React.useState({ ready: false, phase: 'checking', requesting: false, completedBytes: 0, totalBytes: 0 })
+      const [speech, setSpeech] = React.useState({ ready: false, phase: 'checking', requesting: false, completedBytes: 0, totalBytes: 0, reason: '', message: '' })
       // A 'Start' click that an unprepared model blocked: once the enable/download chain
       // reports ready, recording begins automatically instead of asking for another click.
-      const [pendingStart, setPendingStart] = React.useState(false)
+      // The intent lives in the shared recorder, keyed by conversation: a 240 MB download
+      // outlives the panel that asked for it (the person switches conversations, the dock
+      // closes), and a remounted panel used to forget it — the model finished downloading
+      // and nothing started.
+      const [pendingStart, setPendingStartState] = React.useState(() => speechStartPending(sessionId))
+      const setPendingStart = React.useCallback((value) => {
+        recorder.pendingStart = value === true ? { sessionId, at: Date.now() } : null
+        setPendingStartState(value === true)
+      }, [sessionId])
 
       // The recording settings — where a cue is cut, and how soon the capture is checked — live
       // on the host. Read them whenever the panel mounts: they used to arrive only after a
@@ -2921,40 +2943,73 @@ function periodBucketOf(startedAt, unit) {
         void (async () => {
           let s = await readSpeechState()
           if (!live) return
-          setSpeech({ ready: s.ready, phase: s.phase, requesting: s.busy, completedBytes: s.completedBytes, totalBytes: s.totalBytes })
+          setSpeech(speechView(s))
           while (live && s.busy) {
             await new Promise((r) => setTimeout(r, 1500))
             if (!live) return
             s = await readSpeechState()
-            if (live) setSpeech({ ready: s.ready, phase: s.phase, requesting: s.busy, completedBytes: s.completedBytes, totalBytes: s.totalBytes })
+            if (live) setSpeech(speechView(s))
           }
         })()
         return () => { live = false }
       }, [])
 
+      // Not ready and nothing in flight: the answer is not final. The speech service may
+      // register a moment after the panel opened, or after the person fixed the voice
+      // input bundle in the Plugins page and came back; a panel that read the state once
+      // kept saying "not available" until it was reopened.
+      React.useEffect(() => {
+        if (speech.ready || speech.requesting) return undefined
+        let live = true
+        let probing = false
+        const probe = async () => {
+          if (probing) return
+          probing = true
+          try {
+            const s = await readSpeechState()
+            if (live && s.ready) setSpeech(speechView(s))
+          } catch {
+            // The next tick tries again.
+          } finally {
+            probing = false
+          }
+        }
+        const timer = setInterval(() => { void probe() }, 5000)
+        const onShow = () => { if (document.visibilityState === 'visible') void probe() }
+        document.addEventListener('visibilitychange', onShow)
+        return () => {
+          live = false
+          clearInterval(timer)
+          document.removeEventListener('visibilitychange', onShow)
+        }
+      }, [speech.ready, speech.requesting])
+
       const prepareSpeech = React.useCallback(async () => {
         setSpeech((c) => ({ ...c, requesting: true }))
         setError('')
+        // A prepare can be accepted and still leave nothing in flight (the provider dropped
+        // it, or a cancel landed in between). It is asked for once more before that is
+        // called stuck; the old loop sat on such a state until the stall timer ran out.
+        let rearmed = false
         try {
           await post('/speech/prepare', {})
           const dl = Date.now() + 600000
           let lastPhase = ''
           let lastBytes = -1
           let lastProgress = Date.now()
+          let idlePolls = 0
           for (;;) {
             const s = await readSpeechState()
             // `requesting` mirrors what the service reports, never "not ready yet": claiming a
             // download that is not happening is what made a stall look like progress.
-            setSpeech({ ready: s.ready, phase: s.phase, requesting: s.busy, completedBytes: s.completedBytes, totalBytes: s.totalBytes })
+            setSpeech(speechView(s))
             if (s.ready) return
             // Terminal states end the wait at once, each with its own answer: a route that does
             // not exist will never become ready, and saying so beats waiting ten minutes.
             if (s.phase === 'missing' || s.phase === 'unavailable' || s.phase === 'failed') {
               setPendingStart(false)
-              setSpeech({ ready: false, phase: s.phase, requesting: false, completedBytes: 0, totalBytes: 0 })
-              setError(s.phase === 'missing'
-                ? t('speechRouteMissing')
-                : (s.message !== '' ? s.message : t('setupPrepareFailed')))
+              setSpeech({ ready: false, phase: s.phase, requesting: false, completedBytes: 0, totalBytes: 0, reason: s.reason, message: s.message })
+              setError(speechFailureText(s, t))
               return
             }
             // A phase that does not move and bytes that do not arrive is a stall: report it
@@ -2964,15 +3019,27 @@ function periodBucketOf(startedAt, unit) {
               lastBytes = s.completedBytes
               lastProgress = Date.now()
             }
+            if (s.busy) idlePolls = 0
+            else idlePolls += 1
+            if (idlePolls === 2 && !rearmed) {
+              rearmed = true
+              idlePolls = 0
+              await post('/speech/prepare', {}).catch(() => undefined)
+            } else if (idlePolls >= 4) {
+              setPendingStart(false)
+              setSpeech({ ready: false, phase: 'failed', requesting: false, completedBytes: 0, totalBytes: 0, reason: 'not-started' })
+              setError(`${t('speechNotStarted')}（${s.phase}）`)
+              return
+            }
             if (Date.now() - lastProgress > 90000) {
               setPendingStart(false)
-              setSpeech({ ready: false, phase: 'failed', requesting: false, completedBytes: 0, totalBytes: 0 })
+              setSpeech({ ready: false, phase: 'failed', requesting: false, completedBytes: 0, totalBytes: 0, reason: 'stalled' })
               setError(`${t('setupPrepareStalled')}（${s.phase}）`)
               return
             }
             if (Date.now() >= dl) {
               setPendingStart(false)
-              setSpeech({ ready: false, phase: 'failed', requesting: false, completedBytes: 0, totalBytes: 0 })
+              setSpeech({ ready: false, phase: 'failed', requesting: false, completedBytes: 0, totalBytes: 0, reason: 'timeout' })
               setError(t('setupPrepareFailed'))
               return
             }
@@ -4328,19 +4395,32 @@ function periodBucketOf(startedAt, unit) {
       // Speaker labels are on by default. The host downloads the model once and caches it,
       // so this normally settles immediately; the poll keeps the status line honest while
       // a first-ever download runs, and a failure leaves the retry button in place.
+      // Two things used to go wrong here. After arming the download the panel stopped
+      // polling, so a download that failed left "not prepared" on screen; and a failure
+      // stayed failed for the rest of the process, because only "not prepared" ever asked
+      // again. Now the download is followed to its end, and a failure is retried once each
+      // time the panel opens — a network hiccup at the first attempt is not permanent.
       React.useEffect(() => {
         let live = true
+        // Arming is bounded: a route that keeps refusing must not turn into a request every
+        // two seconds for as long as the panel is open.
+        let armed = 0
+        const pause = () => new Promise((resolve) => setTimeout(resolve, 2000))
         const settle = async () => {
           try {
             const value = await get('/speaker')
             if (!live) return
             setSpeaker({ phase: value.phase, message: value.message ?? '', completedBytes: value.completedBytes ?? 0, totalBytes: value.totalBytes ?? 0 })
-            if (value.phase === 'unprepared') {
+            const needsPrepare = value.phase === 'unprepared' || value.phase === 'failed'
+            if (needsPrepare && armed < 2) {
+              armed += 1
               await post('/speaker/prepare', {}).catch(() => undefined)
+              await pause()
+              if (live) await settle()
               return
             }
             if (value.phase === 'downloading') {
-              await new Promise((resolve) => setTimeout(resolve, 2000))
+              await pause()
               if (live) await settle()
             }
           } catch {
@@ -6433,18 +6513,26 @@ function periodBucketOf(startedAt, unit) {
           h('p', { style: styles.subtitle }, speech.requesting
             ? (speechDetail !== '' ? speechDetail : t('speechPreparing'))
             // Each unresolved state says what it actually is: still checking, the route is
-            // missing (a broken install, and the person can fix it), or the service is out.
-            : speech.phase === 'checking' ? t('speechChecking')
-              : speech.phase === 'missing' ? t('speechRouteMissing')
-                : speech.phase === 'unavailable' ? t('speechUnavailableHint')
-                  : t('speechPrepareHint')),
+            // missing (a broken install, and the person can fix it), the service is out, or
+            // the service is there but needs a person's attention (the reason is the error line).
+            : SPEECH_SERVICE_REASONS.has(speech.reason) ? (speech.message !== '' ? speech.message : t('speechNeedsAttention'))
+              : speech.phase === 'checking' ? t('speechChecking')
+                : speech.phase === 'missing' ? t('speechRouteMissing')
+                  : speech.phase === 'unavailable' ? t('speechUnavailableHint')
+                    : t('speechPrepareHint')),
           pendingStart ? h('p', { style: styles.status }, t('speechAutoStart')) : null,
           h('div', { style: styles.row }, [
-            h(Btn, { key: 'dl', type: 'button', style: styles.button, disabled: speech.requesting, onClick: () => { void prepareSpeech() } }, speech.requesting ? t('preparingInPanel') : t('speechPrepareAction')),
+            h(Btn, { key: 'dl', type: 'button', style: styles.button, disabled: speech.requesting, onClick: () => { void prepareSpeech() } }, speech.requesting
+              ? t('preparingInPanel')
+              : (speech.phase === 'failed' || speech.phase === 'unavailable') ? t('speechRetryAction') : t('speechPrepareAction')),
+            typeof props.openVoiceInputBundle === 'function' && !speech.requesting ? h(Btn, { key: 'dt', type: 'button', style: styles.linkButton, onClick: () => props.openVoiceInputBundle() }, t('setupDetails')) : null,
             pendingStart ? h(Btn, { key: 'cn', type: 'button', style: styles.button, onClick: () => setPendingStart(false) }, t('speechCancel')) : null,
-            typeof props.openVoiceInputBundle === 'function' && !speech.requesting && !pendingStart ? h(Btn, { key: 'dt', type: 'button', style: styles.linkButton, onClick: () => props.openVoiceInputBundle() }, t('setupDetails')) : null,
           ]),
-        ]) : error === '' ? null : h('p', { key: 'error', style: styles.error }, `${t('error')}: ${error}`),
+        ]) : null,
+        // The reason a preparation failed is shown even while speech recognition is not
+        // ready. It used to be replaced by the help block above, so "准备中…" turned into
+        // "未开始" with nothing saying why.
+        error === '' ? null : h('p', { key: 'error', style: styles.error }, `${t('error')}: ${error}`),
         // The terminology list: a dialog now, opened from the More menu. Edits land in the
         // meeting as they are typed, so closing it is the whole save story.
         termsOpen ? h(Dialog, {
@@ -8943,6 +9031,54 @@ function periodBucketOf(startedAt, unit) {
       ]))
     }
 
+    /** How long a Start waits for its model before the intent is dropped. */
+    const PENDING_START_TTL_MS = 30 * 60 * 1000
+
+    /**
+     * Reasons that belong to the speech service rather than to the model: nothing the
+     * panel can download fixes them, so the panel says so instead of "not enabled yet".
+     */
+    const SPEECH_SERVICE_REASONS = new Set(['stale-copy', 'rows-inactive', 'service-pending', 'restart-required', 'enable-failed', 'no-provider'])
+
+    /**
+     * Whether this conversation is still waiting to start recording once the speech model
+     * is ready — a Start clicked earlier, before the panel was closed or switched away.
+     * @param sessionId - Conversation the panel shows.
+     * @returns true when a recent Start of this conversation is still pending.
+     */
+    function speechStartPending(sessionId) {
+      const pending = recorder.pendingStart
+      if (pending === null || pending === undefined || pending.sessionId !== sessionId) return false
+      if (Date.now() - pending.at > PENDING_START_TTL_MS) {
+        recorder.pendingStart = null
+        return false
+      }
+      return true
+    }
+
+    /**
+     * The panel's view of one speech state reading.
+     * @param s - What `readSpeechState()` returned.
+     * @returns the `speech` state to store.
+     */
+    function speechView(s) {
+      return { ready: s.ready, phase: s.phase, requesting: s.busy, completedBytes: s.completedBytes, totalBytes: s.totalBytes, reason: s.reason, message: s.message }
+    }
+
+    /**
+     * Say why speech recognition could not be prepared, most useful first: the host's own
+     * explanation (a missing service, a version mismatch), then the provider's error (a
+     * download that failed), then the generic hint.
+     * @param s - The terminal speech state.
+     * @param t - Locale function.
+     * @returns the sentence to show.
+     */
+    function speechFailureText(s, t) {
+      if (s.phase === 'missing') return t('speechRouteMissing')
+      if (s.phase === 'unavailable') return s.message !== '' ? s.message : t('speechUnavailableHint')
+      return s.message !== '' ? `${t('speechPrepareFailed')}：${s.message}` : t('setupPrepareFailed')
+    }
+
     const SPEECH_BUSY = ['downloading', 'checking', 'loading', 'waking']
     async function readSpeechState() {
       try {
@@ -8950,9 +9086,10 @@ function periodBucketOf(startedAt, unit) {
         const phase = typeof reply.phase === 'string' ? reply.phase : 'unavailable'
         const ready = reply.ready === true || phase === 'ready'
         const message = typeof reply.message === 'string' ? reply.message : ''
+        const reason = typeof reply.reason === 'string' ? reply.reason : ''
         const completedBytes = typeof reply.completedBytes === 'number' ? reply.completedBytes : 0
         const totalBytes = typeof reply.totalBytes === 'number' ? reply.totalBytes : 0
-        return { ready, phase, busy: SPEECH_BUSY.includes(phase), message, completedBytes, totalBytes }
+        return { ready, phase, busy: SPEECH_BUSY.includes(phase), message, reason, completedBytes, totalBytes }
       } catch (failure) {
       // A missing or unreachable route is NOT readiness. This fallback once said `ready: true`,
       // which turned a half-installed plugin (no host routes registered at all) into "ready"
@@ -8964,6 +9101,7 @@ function periodBucketOf(startedAt, unit) {
         phase: status === 404 ? 'missing' : 'unavailable',
         busy: false,
         message: failure instanceof Error ? failure.message : String(failure),
+        reason: '',
         completedBytes: 0,
         totalBytes: 0,
       }
@@ -9457,9 +9595,11 @@ function periodBucketOf(startedAt, unit) {
         }, MeetingHubPage))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS,
-          // The row's projection text (and its tooltip): the version rides along so the plugin
-          // can be identified as a specific build from the menu itself, not only from About.
-          label: () => (installedVersion.text === '' ? t('hubTitle') : `${t('hubTitle')} · v${installedVersion.text}`),
+          // The row's projection text (and its tooltip) is the plugin's name and nothing
+          // else. The version used to ride along here ("会议管理 · v0.1.0-preview.10"),
+          // which made the name itself change with every build. The installed version is
+          // still shown, as a small badge beside a title, on the panel tab and the hub page.
+          label: () => t('hubTitle'),
         }, MeetingPanelIcon))
         try {
           ctx.slots.inject('plugins.bundle.activation', () => ctx.slots.register({ name: 'plugins.bundle.activation', key: 'dsh-meeting-room', locale: NS }, SetupNotice))

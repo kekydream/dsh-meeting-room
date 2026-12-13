@@ -186,6 +186,7 @@ import {
   pushToPeople,
   readSpeechState,
   prepareSpeech,
+  cachedSpeechDiagnosis,
 } from './host-tools.js'
 
 /**
@@ -1860,8 +1861,17 @@ export function createHandler(ctx) {
 
       if (method === 'GET' && route === '/speech') {
         // Report whether the transcription provider can record right now, so the
-        // browser half can warn on panel load instead of the first failed cue.
-        sendJson(res, 200, readSpeechState(ctx))
+        // browser half can warn on panel load instead of the first failed cue. When the
+        // service itself is missing, say why: the panel polls this while it waits.
+        const state = readSpeechState(ctx)
+        if (state.phase === 'unavailable' && state.providerId === '') {
+          const diagnosis = await cachedSpeechDiagnosis(ctx).catch(() => null)
+          if (diagnosis !== null) {
+            state.reason = diagnosis.code
+            state.message = diagnosis.message
+          }
+        }
+        sendJson(res, 200, state)
         return
       }
 

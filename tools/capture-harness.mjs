@@ -14,7 +14,8 @@
  *   node <插件目录>/tools/capture-harness.mjs [插件目录] [场景,场景…]
  * 场景：happy（停一场再开一场、换对话再开一场）| micfail（麦克风被占用）| reload（录音中页面刷新）
  *       | switchaway（录音时切换到别的对话）| silent（只有绝对静音、巡检弹卡并换设备）
- *       | norec（有音频但识别不出字）　　默认全部。任一场景失败时退出码为 1。
+ *       | norec（有音频但识别不出字）| speechstuck（语音识别服务没有加载：说出原因而不是回到「未开始」）
+ *       | speechlate（语音输入组件没启用：启用后自动开始）　　默认全部。任一场景失败时退出码为 1。
  *
  * 本插件由博尔塔拉融媒体中心媒体传播与认知重点实验室制作。
  * 制作人：杨道泉　邮箱：yangdaoquan@qq.com
@@ -27,7 +28,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec'] = process.argv.slice(2)
+const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec,speechstuck,speechlate'] = process.argv.slice(2)
 // The stand-ins are not dependencies of this package: they are resolved from wherever the
 // command is run, so a scratch directory can hold them without touching the plugin.
 const scratchRequire = createRequire(join(process.cwd(), 'package.json'))
@@ -65,10 +66,35 @@ const fakeSpeech = {
   snapshot: () => ({ providers: [{ id: 'fake', preparation: { phase: 'ready' } }], selection: { providerId: 'fake', language: 'zh' } }),
   prepare() {},
 }
+/**
+ * The speech service as far as the host is concerned: `undefined` models a DSH whose
+ * `speechToText` never loaded (the situation behind "准备中… then 未开始").
+ */
+let speechService = fakeSpeech
+/** Stand-in for the plugin manager: what the voice-input bundle and its rows look like. */
+const speechManager = {
+  /** Whether the bundle is in the profile's selection. */
+  enabled: true,
+  /** Whether its rows are loaded (false models rows DSH refused to load). */
+  rowsActive: true,
+  enables: 0,
+  onEnable: null,
+  listBundles: async () => [{ name: '@deepseek-ai/dsh-experimental-voice-input-bundle', enabled: speechManager.enabled, version: '0.2.2-rc.5' }],
+  listPlugins: async () => [{ entryId: 'include:speech-to-text', moduleName: '@deepseek-ai/dsh-experimental-speech-to-text', enabled: speechManager.rowsActive, fiberPhase: speechManager.rowsActive ? 'active' : null }],
+  setBundleEnabled: async () => {
+    speechManager.enables += 1
+    speechManager.enabled = true
+    if (speechManager.onEnable !== null) await speechManager.onEnable()
+    return { application: 'applied', changed: true }
+  },
+}
 const hostCtx = {
   logger: { info() {}, warn() {}, error() {} },
   get(name) {
-    if (name === 'speechToText') return fakeSpeech
+    if (name === 'speechToText') return speechService
+    if (name === 'pluginManager') return speechManager
+    // The temporary DSH_HOME stands in for the profile directory.
+    if (name === 'profileContext') return { dir: home }
     if (name === 'sessionController') return { prompt: async () => {} }
     return undefined
   },
@@ -531,6 +557,62 @@ const scenarios = {
     await view.unmount()
     await setCaptureTiming(10)
     await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
+  },
+
+  /**
+   * 用户原话：点「开始记录」出现「正在准备语音识别…」，几秒后变回「未开始」。
+   * 根因不是模型没下载，而是语音识别服务没有加载：语音输入组件已启用，但 profile 里留着
+   * 一份旧版本副本，被 DSH 拒绝加载。面板必须说出这个原因，而不是无声地回到「未开始」。
+   */
+  async speechstuck() {
+    const page = loadPage()
+    speechService = undefined
+    speechManager.enabled = true
+    speechManager.rowsActive = false
+    speechManager.enables = 0
+    const stale = join(home, 'node_modules', '@deepseek-ai', 'dsh-experimental-speech-to-text')
+    await fs.mkdir(stale, { recursive: true })
+    await fs.writeFile(join(stale, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-experimental-speech-to-text', version: '0.2.0-rc.2' }), 'utf8')
+    try {
+      sessions.ensureMeetingForSession(hostCtx, { id: 'session-stuck', header: { createdAt: Date.now() } })
+      const view = await page.mount('session-stuck')
+      await sleep(600)
+      const live = await askToRecord('session-stuck', '语音识别服务没有加载时的一次开始', false)
+      expect(live === null, '服务没有加载时不会开始录音')
+      await sleep(800)
+      const text = view.host.textContent
+      expect(text.includes('0.2.0-rc.2') && text.includes('0.2.2-rc.5'), '面板说出「配置里的版本与当前 DSH 不一致」')
+      expect(text.includes('出错'), '失败原因显示在面板上，不再被帮助提示挡住')
+      expect(speechManager.enables === 0, '组件已经启用时不再重复启用')
+      const trace = await fs.readFile(join(home, 'meeting-room', 'speech.log'), 'utf8').catch(() => '')
+      expect(trace.includes('service-missing') && trace.includes('stale-copy'), '诊断结果写进了 speech.log')
+      log('   面板：', panelState(view.host))
+      await view.unmount()
+    } finally {
+      speechService = fakeSpeech
+      speechManager.rowsActive = true
+      await fs.rm(join(home, 'node_modules'), { recursive: true, force: true })
+    }
+  },
+
+  /** 语音输入组件没启用：启用后要等一会儿服务才出现，之后录音自己开始。 */
+  async speechlate() {
+    const page = loadPage()
+    speechService = undefined
+    speechManager.enabled = false
+    speechManager.rowsActive = false
+    speechManager.enables = 0
+    speechManager.onEnable = async () => {
+      await sleep(3000)
+      speechService = fakeSpeech
+      speechManager.rowsActive = true
+    }
+    try {
+      await recordAndStop(page, 'session-late', '启用语音输入之后的第一场')
+      expect(speechManager.enables === 1, '组件没启用时只启用一次')
+    } finally {
+      speechManager.onEnable = null
+    }
   },
 }
 

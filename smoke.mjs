@@ -560,6 +560,96 @@ check('客户端不再把探测失败当作就绪', !/catch\s*\{\s*return\s*\{\s
 check('客户端初始状态不谎报就绪', !/useState\(\{\s*ready:\s*true/u.test(clientSource))
 check('失败的路由请求带上 HTTP 状态（用来区分 404 与忙）', clientSource.includes('failure.status = response.status'))
 check('准备过程对终态与停滞都有出口（不会空等十分钟）', clientSource.includes('setupPrepareStalled') && clientSource.includes("s.phase === 'missing'"))
+
+// ---------------------------------------------------------------------------
+// 7f-2. 「正在准备语音识别…」几秒后变回「未开始」（用户反馈）
+// ---------------------------------------------------------------------------
+// 实测根因不在模型：模型文件齐全、校验通过。是语音识别服务根本没有加载——语音输入组件已启用，
+// 但 profile 里留着一份旧版本副本（0.2.0-rc.2），与当前 DSH（0.2.2-rc.5）不匹配，被 DSH 拒绝加载。
+// 旧逻辑只会把组件「再启用一次」（没有效果），干等十秒，然后把原因藏起来。下面逐条守住新行为。
+const speechSpeech = { resolve: ({ audio }) => ({ audio }), snapshot: () => ({ providers: [{ id: 'fake', preparation: { phase: 'standby' } }], selection: { providerId: 'fake' } }), prepare() {} }
+const speechProfile = join(tmp, 'speech-profile')
+const staleCopy = join(speechProfile, 'node_modules', '@deepseek-ai', 'dsh-experimental-speech-to-text')
+await fs.mkdir(staleCopy, { recursive: true })
+await fs.writeFile(join(staleCopy, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-experimental-speech-to-text', version: '0.2.0-rc.2' }), 'utf8')
+const speechRow = (rowId, enabled, fiberPhase) => ({ entryId: `include:${rowId}`, moduleName: `@deepseek-ai/dsh-experimental-${rowId === 'speech-to-text' ? 'speech-to-text' : rowId}`, enabled, fiberPhase })
+const speechRowsInactive = [
+  speechRow('speech-to-text', false, null),
+  speechRow('speech-to-text-sensevoice', false, null),
+]
+/** A host context whose speech service is missing, with a plugin manager that can be told what the profile looks like. */
+function speechContext({ bundleEnabled, rows, afterEnable, manager = true, profileDir = speechProfile }) {
+  const state = { enables: 0, service: undefined }
+  const managerApi = {
+    listBundles: async () => [{ name: tools.SPEECH_BUNDLE, enabled: bundleEnabled, version: '0.2.2-rc.5' }],
+    listPlugins: async () => rows,
+    setBundleEnabled: async () => { state.enables += 1; if (afterEnable !== undefined) await afterEnable(state); return { application: 'applied', changed: true } },
+  }
+  const speechCtx = {
+    logger: ctx.logger,
+    get(name) {
+      if (name === 'speechToText') return state.service
+      if (name === 'pluginManager') return manager ? managerApi : undefined
+      if (name === 'profileContext') return { dir: profileDir }
+      return undefined
+    },
+  }
+  return { ctx: speechCtx, state }
+}
+check('语音识别服务缺失时带原因码，而不是一句空的「不可用」', tools.readSpeechState(speechContext({ bundleEnabled: true, rows: [] }).ctx).reason === 'service-missing')
+
+// 组件已启用、组件行没有加载、profile 里留着旧副本：说出版本不一致。
+const staleCtx = speechContext({ bundleEnabled: true, rows: speechRowsInactive })
+const staleDiagnosis = await tools.speechDiagnosis(staleCtx.ctx, null)
+check('组件已启用却不加载、且 profile 留着旧副本时，指出与当前 DSH 版本不一致',
+  staleDiagnosis.code === 'stale-copy' && staleDiagnosis.message.includes('0.2.0-rc.2') && staleDiagnosis.message.includes('0.2.2-rc.5'))
+// 没有旧副本：仍然是「组件没有加载」，但不冤枉版本。
+const noCopyDiagnosis = await tools.speechDiagnosis(speechContext({ bundleEnabled: true, rows: speechRowsInactive, profileDir: join(tmp, 'no-such-profile') }).ctx, null)
+check('没有旧副本时只说组件没有加载，不指控版本', noCopyDiagnosis.code === 'rows-inactive' && !noCopyDiagnosis.message.includes('0.2.0'))
+check('组件根本没启用时原因码是「未启用」', (await tools.speechDiagnosis(speechContext({ bundleEnabled: false, rows: [] }).ctx, null)).code === 'bundle-off')
+check('组件行已激活、服务却还没出现时，报「即将就绪」而不是终态失败',
+  (await tools.speechDiagnosis(speechContext({ bundleEnabled: true, rows: [speechRow('speech-to-text', true, 'active')] }).ctx, null)).code === 'service-pending')
+check('没有插件管理器时给出可操作的提示，而不是抛错',
+  (await tools.speechDiagnosis(speechContext({ bundleEnabled: true, rows: [], manager: false }).ctx, null)).code === 'service-missing')
+
+// 用户点的那一下：组件早已启用，旧逻辑会再启用一次并干等十秒；现在立即回答原因。
+const stuckPrepare = speechContext({ bundleEnabled: true, rows: speechRowsInactive })
+const startedAt = Date.now()
+const stuckAnswer = await tools.prepareSpeech(stuckPrepare.ctx)
+check('组件已启用时不再重复启用，立即回答原因', stuckPrepare.state.enables === 0 && stuckAnswer.reason === 'stale-copy'
+  && stuckAnswer.ready === false && Date.now() - startedAt < 5000, `reason=${stuckAnswer.reason} enables=${stuckPrepare.state.enables}`)
+check('回答里带着给用户看的一句话：指出配置目录、要求移除旧副本，而不是让人去点不存在的「更新」',
+  typeof stuckAnswer.message === 'string' && stuckAnswer.message.includes(speechProfile) && stuckAnswer.message.includes('移除')
+  && !stuckAnswer.message.includes('更新到当前版本'))
+// 组件没启用：启用一次，等服务出现，再进入准备模型的流程。
+const freshCtx = speechContext({ bundleEnabled: false, rows: [], afterEnable: (state) => { state.service = speechSpeech } })
+const freshAnswer = await tools.prepareSpeech(freshCtx.ctx)
+check('组件未启用时启用一次并接着准备模型', freshCtx.state.enables === 1 && freshAnswer.ready === true && freshAnswer.phase === 'standby')
+// 启用后要求重启：如实转告，而不是报「下载失败」。
+const restartCtx = speechContext({ bundleEnabled: false, rows: [] })
+restartCtx.ctx.get('pluginManager').setBundleEnabled = async () => ({ application: 'restart-required' })
+const restartAnswer = await tools.prepareSpeech(restartCtx.ctx)
+check('启用后需要重启时如实说明', restartAnswer.reason === 'restart-required' && restartAnswer.message.includes('重启'))
+
+const noSpeechHandler = createHandler(speechContext({ bundleEnabled: true, rows: [] }).ctx)
+const speechRoute = await call('/speech', undefined, 'GET', noSpeechHandler)
+check('面板轮询的 /speech 在服务缺失时带上原因与提示', typeof speechRoute.value.reason === 'string' && speechRoute.value.reason !== ''
+  && speechRoute.value.message !== '', `reason=${speechRoute.value.reason}`)
+sessions.ensureMeetingForSession(ctx, { id: 'session-speech-note', header: { createdAt: started } })
+const recordWithNoSpeech = tools.meetingSession({ action: 'record' }, { agent: { session: { id: 'session-speech-note' } } }, speechContext({ bundleEnabled: true, rows: [] }).ctx)
+check('Agent 的开始请求回执说明语音识别还没加载', recordWithNoSpeech.includes('已请求开始录音') && recordWithNoSpeech.includes('语音识别服务目前没有加载'))
+await call('/record', { sessionId: 'session-speech-note' }, 'POST')
+
+// 面板这一侧：原因要显示出来，准备卡住会重新发起，开始录音的意图不随面板关闭而丢失。
+check('面板在语音识别未就绪时也显示失败原因', clientSource.includes('SPEECH_SERVICE_REASONS.has(speech.reason)') && clientSource.includes('speechFailureText(s, t)'))
+check('准备被接受却没有任何进展时，面板会再发起一次', clientSource.includes('rearmed = true') && clientSource.includes("t('speechNotStarted')"))
+check('开始录音的意图留在共享状态里，面板关闭再打开仍然有效', clientSource.includes('function speechStartPending') && clientSource.includes('recorder.pendingStart'))
+check('面板打开时语音识别未就绪会定期重读，而不是只读一次', clientSource.includes("setInterval(() => { void probe() }, 5000)"))
+// 同一类问题的另外两处：发言人模型下载失败后永远不再重试；两个模型的下载没有超时。
+const speakerSource = await fs.readFile(join(here, 'host-speaker.js'), 'utf8')
+const handwritingSource = await fs.readFile(join(here, 'host-handwriting.js'), 'utf8')
+check('发言人模型准备失败后，面板重新打开会再试一次并跟到结束', clientSource.includes("value.phase === 'unprepared' || value.phase === 'failed'") && clientSource.includes('armed < 2'))
+check('发言人模型与手写模型的下载都有超时，不会无限挂着', speakerSource.includes('AbortSignal.timeout(SPEAKER_DOWNLOAD_TIMEOUT_MS)') && handwritingSource.includes('AbortSignal.timeout(HANDWRITING_DOWNLOAD_TIMEOUT_MS)'))
 // §5.1/§5.2/§5.5 的实际入口：这些名字或调用一旦被改掉，对应功能就会静默消失。
 check('面板标题行含名称、类型与系列导航', clientSource.includes('titlerow') && clientSource.includes('series.prev') && clientSource.includes("saveMeta({ kind"))
 check('四套一键提炼按钮都在', ['distillBriefing', 'distillReview', 'distillWeekly', 'distillMonthly'].every((key) => clientSource.includes(`${key}:`)))
@@ -647,15 +737,17 @@ check('采集期间向宿主报到，页面离开时交还录音', clientSource.
 check('麦克风打不开时交还刚开的会议，不在别的会议录音时盲目开始',
   clientSource.includes("post('/release', { meetingId: created.meetingId })")
   && clientSource.includes("t('anotherMeetingRecording')") && clientSource.includes('busyWindow'))
-// 插件要在界面上自报「装的是哪个版本」：菜单行、右侧页签、插件首页共用宿主 /version，
-// 客户端不写死版本号（否则升级后页面会说自己是个不存在的版本）。
-check('菜单行 / 页签 / 插件首页都能看到版本号，且读的是宿主 /version',
+// 插件要在界面上自报「装的是哪个版本」：右侧页签、插件首页共用宿主 /version，客户端不写死
+// 版本号（否则升级后页面会说自己是个不存在的版本）。左侧菜单行的文字是插件名称本身，不带版本号：
+// 「会议管理 · v0.1.0-preview.10」让名称随每个构建变化，用户反馈这不对。
+check('页签 / 插件首页能看到版本号且读的是宿主 /version，菜单行只显示名称',
   clientSource.includes('const installedVersion = {')
   && clientSource.includes("get('/version')")
   && clientSource.includes('function loadVersion')
   && clientSource.includes('function useInstalledVersion')
   && clientSource.includes('styles.tabVersion') && clientSource.includes('styles.hubVersion')
-  && clientSource.includes('label: () => (installedVersion.text')
+  && clientSource.includes('label: () => t(\'hubTitle\'),')
+  && !clientSource.includes("t('hubTitle')} · v${")
   && clientSource.includes('void loadVersion()'))
 // 每场新会议从 S1 重新认人：上一场的发言人库不能拿来匹配这一场的人。
 check('每场新会议开始时清空上一场的发言人库', (await fs.readFile(join(here, 'host-routes.js'), 'utf8')).includes('resetSpeakerGallery()')

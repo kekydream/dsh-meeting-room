@@ -193,6 +193,9 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 | C7 | 长 cue 按句切分、被停顿截断的句子并回 | 一行十秒，纪要不可读 | 已有（`splitCueIntoSentences`、`mergeContinuation`） | P2 | 中 |
 | C8 | 停止时从整场录音重判发言人，失败不影响文字 | 工人晚到/崩溃导致前后半场标签断裂 | 已有（`finalizeRecording` 的 `relabelFromRecording`、`relabelSpeakers`、`voiceCentroids`） | P2 | 中 |
 | C9 | 单个空文本 cue 的重试与「这段没听清」标记 | 偶发空结果被当成会议没人说话 | 建议 | P1 | 中 |
+| C10 | 语音识别服务缺失时先诊断再准备：组件是否启用、组件行是否加载、profile 里是否有旧版本副本；原因显示在面板上并写入 `speech.log` | 「准备中…」之后无声地回到「未开始」，用户以为是模型没下载（实际是服务没加载） | preview.10 新增（`speechDiagnosis`、`prepareSpeech`、面板 `speechFailureText`；smoke 7f-2 段；复现台 `speechstuck`） | P0 | 小 |
+| C11 | 准备被接受却没有进展时再发起一次；未就绪时定期重读；开始录音的意图按对话保留 30 分钟 | 服务稍后才加载 / 面板关闭后模型下载完却不开始 | preview.10 新增（面板 `rearmed`、每 5 秒重读、`recorder.pendingStart`；复现台 `speechlate`） | P1 | 小 |
+| C12 | 模型下载有超时（发言人 180 秒、手写 300 秒）；发言人准备失败后重新打开面板再试一次 | 连接被挡住时无限挂着；一次网络故障让发言人识别整个进程内都不可用 | preview.10 新增（`AbortSignal.timeout`、面板 `armed < 2`） | P1 | 小 |
 
 ### 3.4 会话与会议状态
 
@@ -353,11 +356,17 @@ body 带上 `captureSnapshot()` 的聚合计数（`blocks`、`peak`、`voiceMs`�
 
 ### 5.2 `tools/capture-harness.mjs` 场景（已落地）
 
-复现台原有 `happy`、`micfail`、`reload`、`switchaway`，本轮新增两个，默认场景列表已扩到 6 个
-（全部通过）。加速方式不是加测试钩子，而是**只在加载时改一处常量**：场景把 `client.js` 源码里的
+复现台原有 `happy`、`micfail`、`reload`、`switchaway`，preview.9 新增两个，preview.10 再新增两个，
+默认场景列表已扩到 8 个（全部通过）。加速方式不是加测试钩子，而是**只在加载时改一处常量**：场景把 `client.js` 源码里的
 `firstCheckMs: 2 * 60 * 1000` 换成 `1.2 秒` 再交给 `new Function`，判据、提示卡、恢复路径全都是
 真实逻辑，只有「等多久」被缩短。
 
+- **`speechstuck`（语音识别服务没有加载）**：宿主的 `speechToText` 设为不存在，替身的插件管理器
+  报告「语音输入组件已启用、组件行没有加载」，临时 profile 里放一份 `0.2.0-rc.2` 的旧副本。
+  断言：请求开始后不会开始录音；面板文本包含两个版本号与「出错」（原因没有被帮助文字挡住）；
+  插件管理器的启用次数为 0（不再重复启用）；`speech.log` 里有 `service-missing` 与 `stale-copy`。
+- **`speechlate`（语音输入组件没启用）**：替身的 `setBundleEnabled` 在 3 秒后才让服务出现。
+  断言：只启用一次；录音自动开始并正常收尾。
 - **`silent`（有块但绝对静音）**：正常开录，假节点每 200 毫秒推 12 个零块（`Float32Array(2048)`）。
   断言：出现「录音采集异常」→ 标题含「绝对静音」→ 先问「这场会议是否已经开始了」→ 点
   「已经开始，帮我排查」出现排查清单（找「声音设置」）→ 点「重新获取麦克风」时 `getUserMedia`

@@ -134,6 +134,9 @@ export function retireSpeakerWorker() {
 /** The running speaker worker, or null. */
 export let speakerWorker = null
 
+/** Longest one origin of the speaker model may take, connect and body together. */
+const SPEAKER_DOWNLOAD_TIMEOUT_MS = 180_000
+
 /**
  * Download the pinned speaker model, verifying its byte count and SHA-256 first.
  * @param ctx - Host context, used for logging which origin failed.
@@ -153,7 +156,10 @@ export async function ensureSpeakerModel(ctx) {
   for (const origin of SPEAKER_MODEL_ORIGINS) {
     const part = `${target}.${process.pid}.part`
     try {
-      const response = await fetch(`${origin}${SPEAKER_MODEL.name}`)
+      // A blocked host does not answer; without a deadline the download — and the
+      // "preparing" the panel shows for it — hangs until the process ends. The signal
+      // covers the body as well, so a stalled transfer ends and the next origin is tried.
+      const response = await fetch(`${origin}${SPEAKER_MODEL.name}`, { signal: AbortSignal.timeout(SPEAKER_DOWNLOAD_TIMEOUT_MS) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const chunks = []
       const hash = createHash('sha256')
