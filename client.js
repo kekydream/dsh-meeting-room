@@ -428,6 +428,14 @@ registerProcessor('meeting-capture', MeetingCapture)
       inkSaved: '笔记已保存',
       inkLocal: '识别为文字',
       inkLocalEmpty: '没有识别出文字，写大一点再试',
+      inkUnavailableTitle: '手写识别暂时用不了',
+      inkUnavailableStill: '现在仍然可以手写并保存为图片，只是不能识别成文字。',
+      inkFixTitle: '修复方法',
+      inkFixStep1: '1. 在插件目录里安装插件自己需要的组件。点下面的按钮复制命令，粘贴到终端执行（命令里已经包含进入目录的一步）：',
+      inkFixStep2: '2. 重启 Harness，再打开手写笔记。',
+      inkFixPinyin: '术语订正需要的组件也没有安装，同一条命令会一并修复；在此之前术语表只按字面替换。',
+      copyFixCommand: '复制命令',
+      inkCommandCopied: '命令已复制',
       inkLasso: '圈选',
       clearEntry: '清除',
       inkLassoHint: '轻点一个字即可选中；长按画布可直接开始圈选',
@@ -895,6 +903,14 @@ registerProcessor('meeting-capture', MeetingCapture)
       inkSaved: 'Note saved',
       inkLocal: 'Recognize as text',
       inkLocalEmpty: 'Nothing was recognized; write larger and retry',
+      inkUnavailableTitle: 'Handwriting recognition is unavailable',
+      inkUnavailableStill: 'You can still write and save notes as pictures; they cannot be turned into text.',
+      inkFixTitle: 'How to fix it',
+      inkFixStep1: '1. Install the components the plugin itself needs, in its directory. Copy the command with the button below and paste it into a terminal (it already changes into the directory):',
+      inkFixStep2: '2. Restart Harness, then open the handwriting pad again.',
+      inkFixPinyin: 'The term-correction component is missing as well; the same command installs both. Until then the terminology list only replaces exact words.',
+      copyFixCommand: 'Copy command',
+      inkCommandCopied: 'Command copied',
       inkLasso: 'Lasso',
       clearEntry: 'Clear',
       inkLassoHint: 'Tap a character to select it; long-press the pad to start a lasso',
@@ -1235,6 +1251,22 @@ registerProcessor('meeting-capture', MeetingCapture)
       healthTitle: { fontSize: '12.5px', fontWeight: 600, lineHeight: 1.5 },
       healthAsk: { margin: 0, fontSize: '12px', lineHeight: 1.6 },
       healthList: { margin: 0, fontSize: '11.5px', lineHeight: 1.7, whiteSpace: 'pre-line', fontFamily: 'inherit' },
+      /**
+       * A directory or command the person is asked to type: monospace, selectable, and
+       * wrapped rather than scrolled out of a narrow panel.
+       */
+      command: {
+        display: 'block',
+        margin: 0,
+        padding: '3px 6px',
+        fontSize: '11.5px',
+        lineHeight: 1.5,
+        fontFamily: 'Consolas, "Courier New", monospace',
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-all',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        borderRadius: '4px',
+      },
       /**
        * The quiet reminder in the status line: a warning the person already answered, kept in
        * view without asking again. Red like the card, small like the status beside it.
@@ -7077,6 +7109,35 @@ function periodBucketOf(startedAt, unit) {
     const CHUNK_STRIDE = 252
 
     /**
+     * How to install what a linked checkout lacks: the directory, the command, and a button
+     * that copies both. Shared by the handwriting pad and the setup notice, so the fix reads
+     * the same wherever the missing component is reported.
+     * @param props - Localized copy, plus `directory` and `fix`.
+     * @returns the numbered steps with a copy button.
+     */
+    function DependencyFix(props) {
+      const t = props.t
+      const [copied, setCopied] = React.useState(false)
+      const copy = async () => {
+        try {
+          await navigator.clipboard.writeText(`cd "${props.directory}"\n${props.fix}`)
+          setCopied(true)
+        } catch {
+          // A clipboard the browser refuses to open: the command is still on screen to copy by hand.
+        }
+      }
+      return h('div', { style: styles.fieldBlock }, [
+        h('span', { key: 'step1', style: styles.healthList }, t('inkFixStep1')),
+        h('code', { key: 'dir', style: styles.command }, `cd "${props.directory}"`),
+        h('code', { key: 'cmd', style: styles.command }, props.fix),
+        h('span', { key: 'step2', style: styles.healthList }, t('inkFixStep2')),
+        h('div', { key: 'actions', style: styles.row }, [
+          h(Btn, { key: 'copy', type: 'button', style: styles.button, onClick: () => { void copy() } }, copied ? t('inkCommandCopied') : t('copyFixCommand')),
+        ]),
+      ])
+    }
+
+    /**
      * Pen canvas for handwritten notes. Implements the Windows pen facts the design
      * pins down: coalesced sampling so fast strokes keep their points, the real 0–1024
      * pressure range, the eraser button bit rather than a pointer type, and scroll
@@ -7097,6 +7158,31 @@ function periodBucketOf(startedAt, unit) {
       const groups = React.useRef([])
       const [tool, setTool] = React.useState('pen')
       const [count, setCount] = React.useState(0)
+      /**
+       * Why recognition cannot run, as `{ message, fix, directory, pinyinMissing }`, or null.
+       * The pad asks the host as it opens, so a missing component is explained before the
+       * first stroke. It used to surface only as an English resolver error after "recognize".
+       */
+      const [problem, setProblem] = React.useState(null)
+      const recognizeDisabled = problem !== null
+      React.useEffect(() => {
+        let live = true
+        void get('/handwriting').then(
+          (value) => {
+            if (!live || typeof value.missing !== 'string' || value.missing === '') return
+            setProblem({
+              message: typeof value.message === 'string' ? value.message : '',
+              fix: typeof value.fix === 'string' && value.fix !== '' ? value.fix : 'pnpm install',
+              directory: typeof value.directory === 'string' ? value.directory : '',
+              pinyinMissing: value.pinyinMissing === true,
+            })
+          },
+          () => {
+            // The route is missing or the host is restarting: recognition reports its own error.
+          },
+        )
+        return () => { live = false }
+      }, [])
 
       /** Stroke width for one pressure sample; the range stays legible for a mouse too. */
       const widthOf = (pressure) => 1.2 + 3.4 * pressure
@@ -7496,6 +7582,8 @@ function periodBucketOf(startedAt, unit) {
 
       /** Recognize the drawing locally — no agent round-trip, no network. */
       const recognizeLocal = async () => {
+        // Nothing to send: the host has already said the component is missing.
+        if (recognizeDisabled) return
         const payloads = packLines(strokes.current)
         if (payloads.length > 0) await props.onRecognizeLocal(payloads, false)
       }
@@ -7505,6 +7593,7 @@ function periodBucketOf(startedAt, unit) {
        * @param asTask - Whether the recognized text also becomes a draft assignment.
        */
       const recognizeSelection = async (asTask) => {
+        if (recognizeDisabled) return
         const chosen = [...selected.current]
         if (chosen.length === 0) return
         const payloads = packLines(chosen)
@@ -7512,6 +7601,16 @@ function periodBucketOf(startedAt, unit) {
       }
 
       return h('div', { style: styles.player }, [
+        // A missing component is stated up front, with the fix: the person can still write
+        // and save a picture, and knows why "recognize" is switched off.
+        problem === null ? null : h('div', { key: 'unavailable', role: 'status', style: styles.healthCard }, [
+          h('span', { key: 'title', style: styles.healthTitle }, t('inkUnavailableTitle')),
+          h('span', { key: 'still', style: styles.healthAsk }, t('inkUnavailableStill')),
+          h('span', { key: 'why', style: styles.healthList }, problem.message),
+          h('span', { key: 'how', style: styles.healthTitle }, t('inkFixTitle')),
+          h(DependencyFix, { key: 'fix', t, directory: problem.directory, fix: problem.fix }),
+          problem.pinyinMissing ? h('span', { key: 'pinyin', style: styles.healthList }, t('inkFixPinyin')) : null,
+        ]),
         h('div', { key: 'bar', style: styles.row }, [
           h(Btn, {
             key: 'pen',
@@ -7562,7 +7661,8 @@ function periodBucketOf(startedAt, unit) {
             key: 'local',
             type: 'button',
             style: styles.buttonActive,
-            disabled: count === 0 && strokes.current.length === 0,
+            disabled: recognizeDisabled || (count === 0 && strokes.current.length === 0),
+            title: recognizeDisabled ? t('inkUnavailableTitle') : undefined,
             onClick: () => { void recognizeLocal() },
           }, t('inkLocal')),
         ]),
@@ -7597,12 +7697,16 @@ function periodBucketOf(startedAt, unit) {
             key: 'recognizeSelection',
             type: 'button',
             style: styles.button,
+            disabled: recognizeDisabled,
+            title: recognizeDisabled ? t('inkUnavailableTitle') : undefined,
             onClick: () => { void recognizeSelection(false) },
           }, t('inkSelection')),
           h(Btn, {
             key: 'toTask',
             type: 'button',
             style: styles.buttonActive,
+            disabled: recognizeDisabled,
+            title: recognizeDisabled ? t('inkUnavailableTitle') : undefined,
             onClick: () => { void recognizeSelection(true) },
           }, t('inkToTask')),
           h(Btn, {
@@ -9111,9 +9215,12 @@ function periodBucketOf(startedAt, unit) {
       const [preparing, setPreparing] = React.useState(false)
       const [done, setDone] = React.useState(false)
       const [failure, setFailure] = React.useState('')
+      /** `directory` of the missing component's fix, or '' when the failure is not a missing dependency. */
+      const [fixDirectory, setFixDirectory] = React.useState('')
+      const [fixCommand, setFixCommand] = React.useState('')
       async function prepare() {
         if (preparing) return
-        setPreparing(true); setDone(false); setFailure('')
+        setPreparing(true); setDone(false); setFailure(''); setFixDirectory(''); setFixCommand('')
         try {
           await post('/prepare', {})
           const deadline = Date.now() + 240000
@@ -9121,7 +9228,15 @@ function periodBucketOf(startedAt, unit) {
             const reply = await get('/prepare')
             const sp = typeof reply.speaker?.phase === 'string' ? reply.speaker.phase : ''
             const hw = typeof reply.handwriting?.phase === 'string' ? reply.handwriting.phase : ''
-            if (sp === 'failed' || hw === 'failed') { setFailure([reply.speaker?.message, reply.handwriting?.message].filter(Boolean).join('; ') || props.t('setupPrepareFailed')); break }
+            if (sp === 'failed' || hw === 'failed') {
+              setFailure([reply.speaker?.message, reply.handwriting?.message].filter(Boolean).join('; ') || props.t('setupPrepareFailed'))
+              // A component the plugin declares is not installed: say what to run, not only what went wrong.
+              if (typeof reply.handwriting?.fix === 'string' && reply.handwriting.fix !== '') {
+                setFixDirectory(typeof reply.handwriting.directory === 'string' ? reply.handwriting.directory : '')
+                setFixCommand(reply.handwriting.fix)
+              }
+              break
+            }
             if (sp !== 'downloading' && sp !== 'unprepared' && hw !== 'downloading' && hw !== 'unprepared') { setDone(true); break }
             if (Date.now() >= deadline) { setFailure(props.t('setupPrepareFailed')); break }
             await new Promise((r) => setTimeout(r, 1500))
@@ -9139,6 +9254,10 @@ function periodBucketOf(startedAt, unit) {
         h('p', { style: styles.note }, props.t('setupNote')),
         h('p', { style: styles.note }, props.t('setupPrepareHint')),
         status,
+        fixCommand === '' ? null : h('div', { key: 'fix', style: styles.fieldBlock }, [
+          h('span', { key: 'title', style: styles.healthTitle }, props.t('inkFixTitle')),
+          h(DependencyFix, { key: 'steps', t: props.t, directory: fixDirectory, fix: fixCommand }),
+        ]),
         h('div', { style: styles.setupFoot }, [
           h(Btn, { key: 'p', type: 'button', style: styles.button, disabled: preparing, onClick: () => { void prepare() } }, props.t('setupPrepare')),
           h(Btn, { key: 'd', type: 'button', style: styles.button, onClick: () => props.onOpenDetails() }, props.t('setupDetails')),

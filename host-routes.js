@@ -54,7 +54,7 @@ import {
 
 import { speakerState, prepareSpeakers, labelCue, relabelFromRecording, noteSpeakerLabel, retireSpeakerWorker, resetSpeakerGallery } from './host-speaker.js'
 import { meetingForSession, captureIsLive, staleCaptures } from './host-sessions.js'
-import { handwritingState, recognizeHandwriting, prepareHandwriting } from './host-handwriting.js'
+import { handwritingState, recognizeHandwriting, prepareHandwriting, handwritingDependencyProblem } from './host-handwriting.js'
 import { flushMeetings, meetingIsEmpty } from './host-persistence.js'
 import { packageMeeting, importPackage } from './host-package.js'
 import { modelState, installModel, importModel, activateModel, removeModel } from './host-models.js'
@@ -187,6 +187,7 @@ import {
   readSpeechState,
   prepareSpeech,
   cachedSpeechDiagnosis,
+  pinyinDependencyProblem,
 } from './host-tools.js'
 
 /**
@@ -1832,7 +1833,18 @@ export function createHandler(ctx) {
       }
 
       if (method === 'GET' && route === '/handwriting') {
-        sendJson(res, 200, { phase: handwritingState.phase, message: handwritingState.message })
+        // The pad asks this as it opens. Resolving the runtime costs nothing, so a linked
+        // checkout that lacks it is reported before the first stroke, together with what to
+        // run — not as an English resolver error after "recognize" was pressed.
+        const problem = handwritingDependencyProblem(ctx)
+        sendJson(res, 200, {
+          phase: handwritingState.phase,
+          message: handwritingState.message,
+          missing: problem === null ? '' : problem.missing,
+          fix: problem === null ? '' : problem.fix,
+          directory: problem === null ? '' : problem.directory,
+          pinyinMissing: pinyinDependencyProblem(ctx) !== null,
+        })
         return
       }
 
@@ -1885,9 +1897,16 @@ export function createHandler(ctx) {
       }
 
       if (method === 'GET' && route === '/prepare') {
+        const problem = handwritingDependencyProblem(ctx)
         sendJson(res, 200, {
           speaker: { phase: speakerState.phase, message: speakerState.message },
-          handwriting: { phase: handwritingState.phase, message: handwritingState.message },
+          handwriting: {
+            phase: handwritingState.phase,
+            message: handwritingState.message,
+            missing: problem === null ? handwritingState.missing : problem.missing,
+            fix: problem === null ? handwritingState.fix : problem.fix,
+            directory: problem === null ? handwritingState.directory : problem.directory,
+          },
         })
         return
       }

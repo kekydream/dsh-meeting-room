@@ -9,7 +9,7 @@
  * 制作人：杨道泉 邮箱：yangdaoquan@qq.com
  * Copyright (c) 博尔塔拉融媒体中心媒体传播与认知重点实验室
  */
-import { readFileSync, mkdirSync, appendFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, appendFileSync, existsSync } from 'node:fs'
 import { readFile, writeFile, mkdir, stat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -991,6 +991,42 @@ async function armSpeech(ctx, speech) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Where the pinyin helper could be loaded from, in order: beside this plugin, then the
+ * profile directory. A linked checkout has no install of its own, so the profile copy is
+ * the one that can still hold it.
+ * @param ctx - Host context.
+ * @returns candidate module paths; empty when neither location applies.
+ */
+function pinyinCandidates(ctx) {
+  const candidates = []
+  try {
+    candidates.push(createRequire(import.meta.url).resolve('pinyin-pro'))
+  } catch {
+    // Not installed beside this plugin; the profile path below may still hold it.
+  }
+  const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : undefined
+  if (typeof profileDir === 'string' && profileDir !== '') {
+    candidates.push(join(profileDir, 'node_modules', 'pinyin-pro', 'dist', 'index.mjs'))
+  }
+  return candidates
+}
+
+/**
+ * Whether the pinyin helper can be loaded at all. Without it the terminology list still
+ * replaces exact words; only the same-sound matching is lost, and the pad that reports a
+ * missing handwriting component says so in the same breath rather than leaving it unsaid.
+ * @param ctx - Host context.
+ * @returns `{ missing: 'pinyin-pro' }` when the helper is nowhere to load from, else null.
+ */
+export function pinyinDependencyProblem(ctx) {
+  if (pinyinSyllables !== null) return null
+  for (const entry of pinyinCandidates(ctx)) {
+    if (existsSync(entry)) return null
+  }
+  return { missing: 'pinyin-pro' }
+}
+
+/**
  * Load the pinyin helper from the profile directory, where a plugin cannot resolve it by
  * name, and remember its absence instead of retrying on every cue.
  * @param ctx - Host context.
@@ -1001,17 +1037,7 @@ export async function loadPinyin(ctx) {
   setPinyinState(pinyinSyllables, true)
   // An installed copy resolves the library normally; a linked checkout has no install of its
   // own, so the profile copy is tried as well.
-  const candidates = []
-  try {
-    candidates.push(createRequire(import.meta.url).resolve('pinyin-pro'))
-  } catch {
-    // Not installed beside this plugin; the profile path below may still hold it.
-  }
-  const profileDir = ctx.get('profileContext')?.dir
-  if (typeof profileDir === 'string' && profileDir !== '') {
-    candidates.push(join(profileDir, 'node_modules', 'pinyin-pro', 'dist', 'index.mjs'))
-  }
-  for (const entry of candidates) {
+  for (const entry of pinyinCandidates(ctx)) {
     try {
       const module = await import(pathToFileURL(entry).href)
       const convert = typeof module.pinyin === 'function' ? module.pinyin : module.default?.pinyin

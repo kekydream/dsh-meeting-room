@@ -650,6 +650,48 @@ const speakerSource = await fs.readFile(join(here, 'host-speaker.js'), 'utf8')
 const handwritingSource = await fs.readFile(join(here, 'host-handwriting.js'), 'utf8')
 check('发言人模型准备失败后，面板重新打开会再试一次并跟到结束', clientSource.includes("value.phase === 'unprepared' || value.phase === 'failed'") && clientSource.includes('armed < 2'))
 check('发言人模型与手写模型的下载都有超时，不会无限挂着', speakerSource.includes('AbortSignal.timeout(SPEAKER_DOWNLOAD_TIMEOUT_MS)') && handwritingSource.includes('AbortSignal.timeout(HANDWRITING_DOWNLOAD_TIMEOUT_MS)'))
+
+// ---------------------------------------------------------------------------
+// 7f-3. 插件自己缺依赖时把话说清楚
+// ---------------------------------------------------------------------------
+// 以目录链接方式安装时，DSH 不替插件安装它声明的依赖（onnxruntime-node、pinyin-pro）。
+// 以前唯一的迹象是写完字点「识别为文字」后一句英文的「Cannot find module 'onnxruntime-node'」。
+// 现在打开手写面板就知道：缺什么、为什么、执行什么命令，识别按钮同时停用。
+const handwritingModule = await import(`${plugin}/host-handwriting.js`)
+let missingRuntime = null
+try { handwritingModule.resolveOnnxRuntime(ctx) } catch (error) { missingRuntime = error }
+check('缺少 onnxruntime-node 时给出中文说明、修复命令和插件目录，而不是英文的找不到模块',
+  missingRuntime !== null && missingRuntime.code === 'missing-dependency'
+  && missingRuntime.message.includes('手写识别需要的组件') && missingRuntime.message.includes('pnpm install')
+  && missingRuntime.message.includes(here) && missingRuntime.message.includes('重启 Harness'))
+const handwritingProblem = handwritingModule.handwritingDependencyProblem(ctx)
+check('动笔之前就能得出结论，并记入手写状态', handwritingProblem !== null
+  && handwritingProblem.missing === 'onnxruntime-node' && handwritingProblem.fix === 'pnpm install'
+  && handwritingModule.handwritingState.phase === 'failed' && handwritingModule.handwritingState.missing === 'onnxruntime-node')
+const handwritingRoute = await call('/handwriting', undefined, 'GET')
+check('/handwriting 带上缺失的组件、修复命令与目录', handwritingRoute.value.missing === 'onnxruntime-node'
+  && handwritingRoute.value.fix === 'pnpm install' && typeof handwritingRoute.value.directory === 'string'
+  && handwritingRoute.value.phase === 'failed' && handwritingRoute.value.message.includes('手写识别需要的组件'))
+const prepareRoute = await call('/prepare', undefined, 'GET')
+check('/prepare 的手写部分同样带上修复信息', prepareRoute.value.handwriting.missing === 'onnxruntime-node'
+  && prepareRoute.value.handwriting.fix === 'pnpm install' && typeof prepareRoute.value.handwriting.directory === 'string')
+check('拼音组件缺失时一并报出（术语表此时只按字面替换）', tools.pinyinDependencyProblem(ctx) !== null
+  && handwritingRoute.value.pinyinMissing === true)
+const runtimeDir = join(tmp, 'runtime-profile', 'node_modules', 'onnxruntime-node')
+await fs.mkdir(runtimeDir, { recursive: true })
+await fs.writeFile(join(runtimeDir, 'package.json'), JSON.stringify({ name: 'onnxruntime-node', version: '0.0.0-test', main: 'index.js' }), 'utf8')
+await fs.writeFile(join(runtimeDir, 'index.js'), '', 'utf8')
+const completeProblem = handwritingModule.handwritingDependencyProblem({
+  logger: ctx.logger,
+  get: (name) => (name === 'profileContext' ? { dir: join(tmp, 'runtime-profile') } : undefined),
+})
+check('组件齐全时依赖检查返回空，不打扰任何人', completeProblem === null
+  && handwritingModule.handwritingState.modulePath === join(runtimeDir, 'index.js'))
+Object.assign(handwritingModule.handwritingState, { phase: 'unprepared', message: '', missing: '', fix: '', directory: '', modulePath: '' })
+check('手写面板一打开就检查依赖、显示修复步骤并停用识别按钮', clientSource.includes("get('/handwriting')")
+  && clientSource.includes('function DependencyFix') && clientSource.includes("t('inkUnavailableTitle')")
+  && clientSource.includes('const recognizeDisabled = problem !== null') && clientSource.includes('styles.command')
+  && clientSource.includes("t('inkFixPinyin')"))
 // §5.1/§5.2/§5.5 的实际入口：这些名字或调用一旦被改掉，对应功能就会静默消失。
 check('面板标题行含名称、类型与系列导航', clientSource.includes('titlerow') && clientSource.includes('series.prev') && clientSource.includes("saveMeta({ kind"))
 check('四套一键提炼按钮都在', ['distillBriefing', 'distillReview', 'distillWeekly', 'distillMonthly'].every((key) => clientSource.includes(`${key}:`)))

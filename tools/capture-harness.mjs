@@ -15,7 +15,8 @@
  * 场景：happy（停一场再开一场、换对话再开一场）| micfail（麦克风被占用）| reload（录音中页面刷新）
  *       | switchaway（录音时切换到别的对话）| silent（只有绝对静音、巡检弹卡并换设备）
  *       | norec（有音频但识别不出字）| speechstuck（语音识别服务没有加载：说出原因而不是回到「未开始」）
- *       | speechlate（语音输入组件没启用：启用后自动开始）　　默认全部。任一场景失败时退出码为 1。
+ *       | speechlate（语音输入组件没启用：启用后自动开始）| inkmissing（插件自己缺依赖：手写面板一打开就说明白）
+ *       　　默认全部。任一场景失败时退出码为 1。
  *
  * 本插件由博尔塔拉融媒体中心媒体传播与认知重点实验室制作。
  * 制作人：杨道泉　邮箱：yangdaoquan@qq.com
@@ -28,7 +29,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec,speechstuck,speechlate'] = process.argv.slice(2)
+const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec,speechstuck,speechlate,inkmissing'] = process.argv.slice(2)
 // The stand-ins are not dependencies of this package: they are resolved from wherever the
 // command is run, so a scratch directory can hold them without touching the plugin.
 const scratchRequire = createRequire(join(process.cwd(), 'package.json'))
@@ -139,6 +140,15 @@ class FakeAudioWorkletNode {
 }
 define('AudioContext', FakeAudioContext)
 define('AudioWorkletNode', FakeAudioWorkletNode)
+// jsdom ships no 2D canvas: without a context the handwriting pad throws while redrawing.
+// The pad only needs the drawing calls not to fail, so every method is a no-op.
+window.HTMLCanvasElement.prototype.getContext = function getContext() {
+  const context = new Proxy({}, {
+    get: (target, key) => (typeof target[key] === 'undefined' ? () => {} : target[key]),
+    set: (target, key, value) => { target[key] = value; return true },
+  })
+  return context
+}
 URL.createObjectURL = () => 'blob:fake'
 URL.revokeObjectURL = () => {}
 Object.defineProperty(window.navigator, 'mediaDevices', {
@@ -613,6 +623,28 @@ const scenarios = {
     } finally {
       speechManager.onEnable = null
     }
+  },
+
+  /**
+   * 以目录链接方式安装时插件自己声明的依赖没有装（onnxruntime-node、pinyin-pro）。
+   * 复现台里的插件目录没有 node_modules，临时的 profile 里也没有，正是这种情况。
+   * 以前唯一的迹象是写完字点「识别为文字」后一句英文的找不到模块。
+   */
+  async inkmissing() {
+    const page = loadPage()
+    sessions.ensureMeetingForSession(hostCtx, { id: 'session-ink', header: { createdAt: Date.now() } })
+    const view = await page.mount('session-ink')
+    const opened = await click(view.host, '手写笔记')
+    expect(opened, '面板上有「手写笔记」入口')
+    const explained = await waitFor(() => (view.host.textContent.includes('手写识别暂时用不了') ? true : null), 6000, '手写面板说明手写识别用不了')
+    if (explained !== true) log('   面板上的按钮：', buttons(view.host).map((button) => `${button.textContent.trim()}${button.disabled ? '(停用)' : ''}`).join(' | '))
+    expect(explained === true, '一打开手写面板就说明手写识别用不了，不用等到写完字点识别')
+    const text = view.host.textContent
+    expect(text.includes('pnpm install') && text.includes('cd "'), '说明里带着修复命令和插件目录')
+    expect(text.includes('术语订正需要的组件也没有安装'), '拼音组件也缺失时一并说明')
+    const recognize = buttonByText(view.host, '识别为文字')
+    expect(recognize !== undefined && recognize.disabled === true, '缺组件时「识别为文字」按钮停用')
+    await view.unmount()
   },
 }
 
