@@ -1,8 +1,8 @@
 # 发布清单（npm 与社区目录）
 
 本文件是**发布前照着做**的清单：先把包装到 npm，再把条目提交到社区插件目录。
-当前包版本见 `package.json`（`0.1.0-preview.10`，**尚未发布**；上一个已发布的是 `0.1.0-preview.8`，
-2026-12-11 发布，`preview` 与 `latest` 两个 dist-tag 都指向它）。
+当前包版本见 `package.json`（`0.1.0-preview.10`，**已于 2026-12-13 发布**；
+`preview` 与 `latest` 两个 dist-tag 都指向它）。
 
 ## 一、发布到 npm
 
@@ -39,6 +39,18 @@ npm publish --tag preview
 > 本机默认 registry 是 npmmirror（只读镜像，发不上去）。发布必须显式指定：
 > `npm publish --registry=https://registry.npmjs.org --tag preview`，
 > 否则会报权限/404 之类的误导性错误。
+
+### 已发布状态（2026-12-13 实测：0.1.0-preview.10）
+
+| 项 | 结果 |
+| --- | --- |
+| 发布线 | `master` 合并提交 `946b749`（PR !10），标签 `v0.1.0-preview.10` 打在合并提交上 |
+| 包 | `dsh-meeting-room@0.1.0-preview.10`，发布时间 2026-12-13T16:13:01Z（`npm view dsh-meeting-room time`） |
+| dist-tags | `preview` 与 `latest` **都**指向 `0.1.0-preview.10`（`dist-tag add … latest` 同步升级） |
+| 包体积 | 41 个文件 / 426.5 kB 打包 / 1,386,772 字节解包；`shasum caf66f8990b03d355bf27385dd047c0695e646c4` |
+| 暂存延迟 | 发布命令 0 退出并打印 `+ dsh-meeting-room@0.1.0-preview.10`，版本 URL 约 **70 秒**后可查（期间 `npm view` 仍报 E404） |
+| 安装副本 | 临时目录 `npm install dsh-meeting-room@0.1.0-preview.10` 通过：**15 个 `host-*.js`** + `client.js` + `index.js` + 两个 locale + `cordis.patch.yml` 齐全，依赖（`onnxruntime-node`、`pinyin-pro`）随包自动安装 |
+| 发布凭据 | 账号开了两步验证（auth-and-writes），发布需要 OTP 或带「Bypass 2FA」的 granular token；本机用后者（写在 `%USERPROFILE%\.npmrc`） |
 
 ### 已发布状态（2026-12-11 实测：0.1.0-preview.8）
 
