@@ -9,6 +9,7 @@
  * 制作人：杨道泉 邮箱：yangdaoquan@qq.com
  * Copyright (c) 博尔塔拉融媒体中心媒体传播与认知重点实验室
  */
+import { readFileSync, mkdirSync, appendFileSync, existsSync } from 'node:fs'
 import { readFile, writeFile, mkdir, stat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -688,9 +689,13 @@ export async function appendChunk(ctx, meeting, pcm, collectedSeconds) {
  * @returns `{ ready, phase, message, providerId, completedBytes, totalBytes }`.
  */
 export function readSpeechState(ctx) {
-  const speech = ctx.get('speechToText')
+  const speech = typeof ctx?.get === 'function' ? ctx.get('speechToText') : undefined
   if (speech === undefined) {
-    return { ready: false, phase: 'unavailable', message: '', providerId: '', completedBytes: 0, totalBytes: 0 }
+    // `reason` tells the two "not ready" cases apart: the service is missing (nothing can
+    // download a model then) or the model itself is not prepared yet. The browser half
+    // used to treat both as "keep waiting", which is how a missing service looked like a
+    // model that never finished downloading.
+    return { ready: false, phase: 'unavailable', message: '', providerId: '', completedBytes: 0, totalBytes: 0, reason: 'service-missing' }
   }
   let snapshot
   try {
@@ -722,35 +727,236 @@ export function readSpeechState(ctx) {
   }
 }
 
+/** The official DSH bundle that provides the `speechToText` service. */
+export const SPEECH_BUNDLE = '@deepseek-ai/dsh-experimental-voice-input-bundle'
+
+/** The package whose row registers the service itself. */
+const SPEECH_SERVICE_PACKAGE = '@deepseek-ai/dsh-experimental-speech-to-text'
+
+/** Every row of the voice-input bundle, by the package it loads. */
+const SPEECH_ROW_PACKAGES = [
+  '@deepseek-ai/dsh-experimental-speech-to-text',
+  '@deepseek-ai/dsh-experimental-speech-to-text-sensevoice',
+  '@deepseek-ai/dsh-experimental-api-speech-to-text',
+  '@deepseek-ai/dsh-experimental-client-ui-voice-input',
+]
+
+/**
+ * How long a freshly enabled bundle may take to register its service. Enabling applies
+ * live, but its rows still have to load and the provider verifies its model cache first;
+ * ten seconds used to be the whole budget, and a slower machine never made it.
+ */
+const SPEECH_ACTIVATE_WAIT_MS = 30_000
+
+/**
+ * Append one line to the speech log, so the next "it said preparing and then stopped" has
+ * a trail instead of a guess. Never throws: logging must not affect the plugin.
+ * @param step - What happened.
+ * @param value - A detail, joined after the step.
+ */
+function traceSpeech(step, value) {
+  try {
+    const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+    const directory = join(home, 'meeting-room')
+    mkdirSync(directory, { recursive: true })
+    appendFileSync(join(directory, 'speech.log'), `${new Date().toISOString()} ${step}${value === undefined ? '' : ` ${typeof value === 'string' ? value : JSON.stringify(value)}`}\n`, 'utf8')
+  } catch {
+    // Silent: the log is a courtesy.
+  }
+}
+
+/**
+ * Explain why the `speechToText` service is missing.
+ *
+ * The chain used to assume the voice-input bundle was simply switched off: it enabled the
+ * bundle, waited ten seconds and gave up. On the machine that reported "准备中… then 未开始"
+ * the bundle had been switched on for a while — what was missing was the service, because
+ * DSH refuses to load a plugin whose declared version does not match the running DSH. A
+ * profile copy left behind by an older DSH (here 0.2.0-rc.2 under DSH 0.2.2-rc.5) makes
+ * every row of the bundle a detached `disabled` row, and nothing in the bundle list or the
+ * patch files says so. This reads the three facts that do tell the stories apart.
+ * @param ctx - Host context, for the optional plugin manager and profile directory.
+ * @param known - The bundle as an earlier `listBundles()` already reported it, if any.
+ * @returns the reason code, a sentence for the panel, and what it was based on.
+ */
+export async function speechDiagnosis(ctx, known) {
+  const manager = typeof ctx?.get === 'function' ? ctx.get('pluginManager') : undefined
+  let bundle = known ?? null
+  if (bundle === null && manager !== undefined && typeof manager.listBundles === 'function') {
+    try {
+      const bundles = await manager.listBundles()
+      bundle = (Array.isArray(bundles) ? bundles : []).find((entry) => entry?.name === SPEECH_BUNDLE) ?? null
+    } catch {
+      // Without the manager the row facts below are simply unavailable.
+    }
+  }
+  let rows = []
+  if (manager !== undefined && typeof manager.listPlugins === 'function') {
+    try {
+      const plugins = await manager.listPlugins()
+      rows = (Array.isArray(plugins) ? plugins : [])
+        .filter((entry) => SPEECH_ROW_PACKAGES.includes(entry?.moduleName))
+        .map((entry) => ({
+          id: typeof entry?.entryId === 'string' ? entry.entryId : '',
+          enabled: entry?.enabled !== false,
+          phase: typeof entry?.fiberPhase === 'string' ? entry.fiberPhase : '',
+        }))
+    } catch {
+      // Reported below as "unknown" rather than as a wrong reason.
+    }
+  }
+  const service = rows.find((row) => row.id === 'include:speech-to-text')
+  // A copy of the speech packages inside the profile's own node_modules is what the rows
+  // load in practice, and it stays at the version an older DSH installed. DSH admits a
+  // plugin only when its declared version matches the running one, so a copy that differs
+  // from the bundle the installation ships is refused.
+  let stale = null
+  const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : undefined
+  if (typeof profileDir === 'string' && profileDir !== '' && typeof bundle?.version === 'string') {
+    try {
+      const local = JSON.parse(readFileSync(join(profileDir, 'node_modules', SPEECH_SERVICE_PACKAGE, 'package.json'), 'utf8'))
+      if (typeof local.version === 'string' && local.version !== bundle.version) {
+        stale = { profile: local.version, installation: bundle.version }
+      }
+    } catch {
+      // No profile copy: the installation's own packages are in use.
+    }
+  }
+  let code
+  let message
+  // Without the manager nothing is known about the bundle: that is not "switched off".
+  if (bundle === null) {
+    code = 'service-missing'
+    message = '语音识别服务不可用：请确认「语音输入」功能已在「插件」页启用；启用后仍不可用时，请重启 Harness。'
+  } else if (bundle.enabled !== true) {
+    code = 'bundle-off'
+    message = '语音输入功能还没有启用。'
+  } else if (service !== undefined && service.phase === 'active') {
+    code = 'service-pending'
+    message = '语音识别组件已加载，但服务还没有就绪：请稍后重试；若一直如此，请重启 Harness。'
+  } else if (stale !== null) {
+    code = 'stale-copy'
+    // The advice here was once "update it in the Plugins page". That was tried on the
+    // machine that reported this: an official bundle offers no Update, switching it off
+    // and on changes nothing, and neither does a restart, because the stale copy is saved
+    // on disk. What does work is removing that copy so the installation's own is used.
+    message = `语音输入组件与当前 DSH 版本不一致：这份配置里保留的是 ${stale.profile}，当前 DSH 自带的是 ${stale.installation}，`
+      + `所以语音识别没有被加载。这是 DSH 升级后遗留的旧副本，「插件」页里的开关和重启都解决不了；`
+      + `需要把配置目录（${profileDir}）里那份旧的语音输入组件移除，让 DSH 改用自带的那份。`
+  } else if (rows.length > 0) {
+    code = 'rows-inactive'
+    message = '语音输入功能已启用，但它的组件没有加载（原因未能确定）。'
+      + '请到「插件」页查看「语音输入」的状态；必要时重启 Harness。'
+  } else {
+    code = 'service-missing'
+    message = '语音识别服务不可用：请确认「语音输入」功能已在「插件」页启用；启用后仍不可用时，请重启 Harness。'
+  }
+  return { code, message, stale, rows, bundle }
+}
+
+/** The last diagnosis, reused for a few seconds so the panel's polling does not ask the manager twice a second. */
+let diagnosisCache = { at: 0, value: null }
+
+/**
+ * `speechDiagnosis()` for a route the panel polls.
+ * @param ctx - Host context.
+ * @returns the diagnosis, at most three seconds old.
+ */
+export async function cachedSpeechDiagnosis(ctx) {
+  if (diagnosisCache.value !== null && Date.now() - diagnosisCache.at < 3000) return diagnosisCache.value
+  const value = await speechDiagnosis(ctx)
+  diagnosisCache = { at: Date.now(), value }
+  return value
+}
+
+/**
+ * Wait for the speech service to register after its bundle was enabled.
+ * @param ctx - Host context.
+ * @param ms - How long to wait.
+ * @returns the service, or undefined when it did not appear in time.
+ */
+async function waitForSpeechService(ctx, ms) {
+  const until = Date.now() + ms
+  for (;;) {
+    const speech = ctx.get('speechToText')
+    if (speech !== undefined) return speech
+    if (Date.now() >= until) return undefined
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+}
+
+/** The "not ready" answer when the service is missing, with the reason attached. */
+async function speechMissing(ctx, known) {
+  const diagnosis = await speechDiagnosis(ctx, known)
+  traceSpeech('service-missing', { code: diagnosis.code, stale: diagnosis.stale, rows: diagnosis.rows })
+  return { ...readSpeechState(ctx), reason: diagnosis.code, message: diagnosis.message }
+}
+
 /**
  * Ask the speech service to prepare the selected local provider (SenseVoice), downloading
  * its model if it has not been fetched yet. Progress is observed through readSpeechState.
  *
- * Robustness: when the speech capability is not loaded at all (the voice-input bundle is
- * disabled), this first enables that bundle programmatically and waits for its provider
- * to register, then starts the model download — so one click installs and downloads.
- *
+ * Robustness: when the speech capability is not loaded at all, this finds out why before
+ * doing anything. A bundle that is switched off gets enabled and the service is given time
+ * to register; a bundle that is already on is not "enabled" again (that is a no-op that
+ * hid the real problem for ten seconds every click) — the rows are examined instead, and
+ * the panel is told what keeps the service from loading.
  * @param ctx - Host context.
- * @returns the state after the request was armed.
+ * @returns the state after the request was armed, or the reason it could not be.
  */
 export async function prepareSpeech(ctx) {
   let speech = ctx.get('speechToText')
-  if (speech === undefined) {
-    const manager = ctx.get('pluginManager')
-    if (manager !== undefined && typeof manager.setBundleEnabled === 'function') {
-      try {
-        await manager.setBundleEnabled('@deepseek-ai/dsh-experimental-voice-input-bundle', true)
-      } catch (error) {
-        return { ready: false, phase: 'failed', message: error instanceof Error ? error.message : String(error), providerId: '' }
-      }
-      // The bundle applies live; give its provider a moment to register.
-      for (let attempt = 0; attempt < 40 && speech === undefined; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        speech = ctx.get('speechToText')
-      }
+  if (speech !== undefined) return armSpeech(ctx, speech)
+  const manager = typeof ctx?.get === 'function' ? ctx.get('pluginManager') : undefined
+  if (manager === undefined || typeof manager.setBundleEnabled !== 'function') return speechMissing(ctx, null)
+  let bundle = null
+  if (typeof manager.listBundles === 'function') {
+    try {
+      const bundles = await manager.listBundles()
+      bundle = (Array.isArray(bundles) ? bundles : []).find((entry) => entry?.name === SPEECH_BUNDLE) ?? null
+    } catch {
+      // Treated as unknown: the enable below is still worth one attempt.
     }
   }
-  if (speech === undefined) return readSpeechState(ctx)
+  if (bundle !== null && bundle.enabled === true) {
+    // Already selected. Its rows are what is not loading; enabling the bundle again would
+    // change nothing, so answer with the reason instead of waiting in silence.
+    const diagnosis = await speechDiagnosis(ctx, bundle)
+    if (diagnosis.code !== 'service-pending') return speechMissing(ctx, bundle)
+    speech = await waitForSpeechService(ctx, SPEECH_ACTIVATE_WAIT_MS)
+  } else {
+    let result
+    try {
+      result = await manager.setBundleEnabled(SPEECH_BUNDLE, true)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      traceSpeech('bundle-enable-failed', message)
+      return { ready: false, phase: 'failed', message, providerId: '', reason: 'enable-failed' }
+    }
+    traceSpeech('bundle-enabled', result)
+    const application = typeof result?.application === 'string' ? result.application : ''
+    if (application === 'restart-required') {
+      return { ready: false, phase: 'unavailable', message: '语音输入功能已启用：需要重启 Harness 才能使用语音识别。', providerId: '', reason: 'restart-required' }
+    }
+    speech = await waitForSpeechService(ctx, SPEECH_ACTIVATE_WAIT_MS)
+  }
+  if (speech === undefined) {
+    const state = await speechMissing(ctx, bundle)
+    if (state.reason === 'service-pending' || state.reason === 'bundle-off') {
+      state.message = `语音输入功能已启用，但语音识别服务在 ${Math.round(SPEECH_ACTIVATE_WAIT_MS / 1000)} 秒内没有加载：请稍后重试；仍不行时重启 Harness。`
+    }
+    return state
+  }
+  return armSpeech(ctx, speech)
+}
+
+/**
+ * Arm the model download once the speech service exists, and report where it stands.
+ * @param ctx - Host context.
+ * @param speech - The speech service.
+ * @returns the provider state after the request was armed.
+ */
+async function armSpeech(ctx, speech) {
   // Right after activation the provider inspects its disk cache. Calling prepare() while
   // that inspection runs is silently ignored by the provider, so wait for the verdict
   // first: the cache either verifies to 'standby' (already usable, no download) or
@@ -760,22 +966,79 @@ export async function prepareSpeech(ctx) {
     await new Promise((resolve) => setTimeout(resolve, 250))
     state = readSpeechState(ctx)
   }
+  if (state.providerId === '') {
+    return { ...state, reason: 'no-provider', message: '语音识别服务已加载，但没有可用的识别提供方：请在「设置 → 语音输入」里选择本地识别（SenseVoice）后重试。' }
+  }
   // Verified resources need no download, and an active task must not be double-armed.
-  if (state.providerId === '' || state.phase === 'ready' || state.phase === 'standby') return state
+  if (state.phase === 'ready' || state.phase === 'standby') return state
   if (state.phase === 'downloading' || state.phase === 'loading' || state.phase === 'waking' || state.phase === 'cancelling') return state
   // 'unprepared', 'cancelled' or a previous 'failed' attempt: nothing is in flight now,
   // so arming the download takes effect; the provider reuses verified files.
   try {
     if (typeof speech.prepare === 'function') speech.prepare(state.providerId)
   } catch (error) {
-    return { ready: false, phase: 'failed', message: error instanceof Error ? error.message : String(error), providerId: state.providerId }
+    const message = error instanceof Error ? error.message : String(error)
+    traceSpeech('arm-failed', message)
+    return { ready: false, phase: 'failed', message, providerId: state.providerId, reason: 'arm-failed' }
   }
-  return readSpeechState(ctx)
+  const armed = readSpeechState(ctx)
+  traceSpeech('armed', { from: state.phase, phase: armed.phase })
+  return armed
 }
 
 // ---------------------------------------------------------------------------
 // Text Correction
 // ---------------------------------------------------------------------------
+
+/**
+ * The first place the pinyin helper is looked up: beside this plugin, which is where an
+ * installed copy of it lives. Tests replace it to reproduce a checkout with nothing installed.
+ */
+let pinyinBesidePlugin = () => createRequire(import.meta.url).resolve('pinyin-pro')
+
+/**
+ * Replace the lookup beside the plugin. For tests only.
+ * @param lookup - The lookup to use, or null to restore the real one.
+ */
+export function setPinyinBesidePluginLookup(lookup) {
+  pinyinBesidePlugin = lookup ?? (() => createRequire(import.meta.url).resolve('pinyin-pro'))
+}
+
+/**
+ * Where the pinyin helper could be loaded from, in order: beside this plugin, then the
+ * profile directory. A linked checkout has no install of its own, so the profile copy is
+ * the one that can still hold it.
+ * @param ctx - Host context.
+ * @returns candidate module paths; empty when neither location applies.
+ */
+function pinyinCandidates(ctx) {
+  const candidates = []
+  try {
+    candidates.push(pinyinBesidePlugin())
+  } catch {
+    // Not installed beside this plugin; the profile path below may still hold it.
+  }
+  const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : undefined
+  if (typeof profileDir === 'string' && profileDir !== '') {
+    candidates.push(join(profileDir, 'node_modules', 'pinyin-pro', 'dist', 'index.mjs'))
+  }
+  return candidates
+}
+
+/**
+ * Whether the pinyin helper can be loaded at all. Without it the terminology list still
+ * replaces exact words; only the same-sound matching is lost, and the pad that reports a
+ * missing handwriting component says so in the same breath rather than leaving it unsaid.
+ * @param ctx - Host context.
+ * @returns `{ missing: 'pinyin-pro' }` when the helper is nowhere to load from, else null.
+ */
+export function pinyinDependencyProblem(ctx) {
+  if (pinyinSyllables !== null) return null
+  for (const entry of pinyinCandidates(ctx)) {
+    if (existsSync(entry)) return null
+  }
+  return { missing: 'pinyin-pro' }
+}
 
 /**
  * Load the pinyin helper from the profile directory, where a plugin cannot resolve it by
@@ -788,17 +1051,7 @@ export async function loadPinyin(ctx) {
   setPinyinState(pinyinSyllables, true)
   // An installed copy resolves the library normally; a linked checkout has no install of its
   // own, so the profile copy is tried as well.
-  const candidates = []
-  try {
-    candidates.push(createRequire(import.meta.url).resolve('pinyin-pro'))
-  } catch {
-    // Not installed beside this plugin; the profile path below may still hold it.
-  }
-  const profileDir = ctx.get('profileContext')?.dir
-  if (typeof profileDir === 'string' && profileDir !== '') {
-    candidates.push(join(profileDir, 'node_modules', 'pinyin-pro', 'dist', 'index.mjs'))
-  }
-  for (const entry of candidates) {
+  for (const entry of pinyinCandidates(ctx)) {
     try {
       const module = await import(pathToFileURL(entry).href)
       const convert = typeof module.pinyin === 'function' ? module.pinyin : module.default?.pinyin
@@ -2131,9 +2384,17 @@ export function meetingSession(args, exec, ctx) {
         + '请先在那场会议的面板点「停止」，再开始新的会议；不要重复请求开始录音。'
     }
     meeting.recordRequestedAt = Date.now()
+    // The panel can only record once speech recognition is ready; when it is not, the
+    // panel prepares it first and starts by itself. The agent is told, so it does not
+    // promise a recording that is about to wait on a download — or on a missing service.
+    const speech = readSpeechState(contextOf(ctx))
+    const speechNote = speech.ready ? '' : (speech.phase === 'unavailable'
+      ? '（语音识别服务目前没有加载：面板会说明原因，录音要等它恢复后才能开始。）'
+      : '（语音识别模型还没有准备好：面板会先自动准备，就绪后开始录音，可能需要几分钟。）')
     return (detached ? '上一场的录音连接已经断开，已自动收尾并保存。' : '')
       + '已请求开始录音：会议面板会自动打开并放到最宽、同时收起左侧工作区，'
       + '随后在几秒内开始录音（浏览器第一次会询问麦克风权限）。'
+      + speechNote
       + '若十几秒后仍未开始，请在面板点「开始记录」。'
       + '录音开始后默认 10 秒做第一次检测、之后每 20 秒一次（两个时间可在「会议管理 → 设置」里改）；'
       + '一直没有有效音频、或识别不到文字时，面板会弹出提示卡让用户确认会议是否已经开始，'

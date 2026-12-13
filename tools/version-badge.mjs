@@ -3,11 +3,12 @@
  *
  * 为什么单独一个工具：`smoke.mjs` 只能断言源码里出现过哪些字符串；而「版本号是从宿主
  * `/version` 读来的、异步到位后才画上去」这件事，只有把真实组件挂起来才能证明。这个脚本
- * 用与 capture-harness 相同的办法（jsdom + 真实的 client.js），挂三处并断言都出现版本号：
+ * 用与 capture-harness 相同的办法（jsdom + 真实的 client.js），挂三处并断言：
  *
- *   - 左侧菜单行的投影文字（`sidebar.panellist` 的 label）
- *   - 右侧面板页签（`sidebar.right.pane.tab.title`）
- *   - 插件首页标题旁（`main:meeting-room`）
+ *   - 右侧面板页签（`sidebar.right.pane.tab.title`）与插件首页标题旁（`main:meeting-room`）
+ *     显示版本号
+ *   - 左侧菜单行的投影文字（`sidebar.panellist` 的 label）只显示插件名称，不带版本号
+ *     （用户反馈：名称变成「会议管理 · v0.1.0-preview.10」不对）
  *
  * 宿主的 `/version` 在这里是替身：`fetch` 固定回插件 `package.json` 的版本，因此断言的是
  * 「界面显示的就是包里那个版本」，而不是写死的字符串。
@@ -127,9 +128,9 @@ const tabTitle = await mount('sidebar.right.pane.tab.title:dsh-meeting-room', {
 })
 check('右侧面板页签显示版本号', tabTitle.includes('会议记录') && tabTitle.includes(tag), tabTitle.slice(0, 80))
 
-// 3) 左侧菜单行的投影文字（label thunk）：宿主每次投影都会重新读它
+// 3) 左侧菜单行的投影文字（label thunk）：它是插件的名称，只显示名称，不带版本号
 const label = registered['sidebar.panellist:meeting-room']?.options?.label?.()
-check('左侧菜单行文字带版本号', typeof label === 'string' && label.includes(tag), String(label))
+check('左侧菜单行只显示名称，不带版本号', label === '会议管理' && !label.includes(tag), String(label))
 
 const failed = results.filter(([, ok]) => !ok)
 console.log(failed.length === 0 ? '\n全部通过' : `\n未通过：${failed.map(([name]) => name).join(' / ')}`)

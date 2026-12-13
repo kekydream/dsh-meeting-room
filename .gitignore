@@ -1,0 +1,5 @@
+# Created by installing this plugin's own dependencies — the handwriting pad's install
+# button, or `pnpm install` in this directory. Neither belongs in the repository.
+node_modules/
+pnpm-lock.yaml
+pnpm-workspace.yaml

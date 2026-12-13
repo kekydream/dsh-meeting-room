@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile, rm, stat, rename } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -44,8 +45,12 @@ export function handwritingDirectory() {
   return join(home, 'handwriting')
 }
 
-/** Handwriting support as this process sees it. */
-export const handwritingState = { phase: 'unprepared', message: '', modulePath: '', modelId: '', modelPath: '' }
+/**
+ * Handwriting support as this process sees it. `missing`, `fix` and `directory` are filled
+ * when a component the plugin declares is not installed (a linked checkout); they let the
+ * panel explain the situation instead of failing on the first recognition.
+ */
+export const handwritingState = { phase: 'unprepared', message: '', modulePath: '', modelId: '', modelPath: '', missing: '', fix: '', directory: '' }
 
 /**
  * The handwriting model this installation runs: the registry's active choice when it is present
@@ -70,6 +75,9 @@ export async function handwritingModelInUse() {
 /** The running handwriting worker, or null. */
 let handwritingWorker = null
 
+/** Longest one origin of a handwriting asset may take, connect and body together. */
+const HANDWRITING_DOWNLOAD_TIMEOUT_MS = 300_000
+
 /**
  * Download any missing handwriting asset, verifying its byte count and digest.
  * @param ctx - Host context, used for logging which origin failed.
@@ -90,7 +98,9 @@ export async function ensureHandwritingAssets(ctx) {
     for (const origin of HANDWRITING_ORIGINS) {
       const part = `${target}.${process.pid}.part`
       try {
-        const response = await fetch(`${origin}${asset.path}`)
+        // The same deadline as the speaker model: an origin that never answers must not
+        // hold the request open forever, and the signal aborts a stalled body as well.
+        const response = await fetch(`${origin}${asset.path}`, { signal: AbortSignal.timeout(HANDWRITING_DOWNLOAD_TIMEOUT_MS) })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const chunks = []
         const hash = createHash('sha256')
@@ -121,6 +131,21 @@ export async function ensureHandwritingAssets(ctx) {
 }
 
 /**
+ * The first place the runtime is looked up: beside this plugin, which is where an installed
+ * copy of it lives. The capture harness and the smoke suite replace it to reproduce a
+ * checkout that has nothing installed, even on a machine where it has.
+ */
+let runtimeBesidePlugin = () => createRequire(import.meta.url).resolve('onnxruntime-node')
+
+/**
+ * Replace the lookup beside the plugin. For tests only.
+ * @param lookup - The lookup to use, or null to restore the real one.
+ */
+export function setRuntimeBesidePluginLookup(lookup) {
+  runtimeBesidePlugin = lookup ?? (() => createRequire(import.meta.url).resolve('onnxruntime-node'))
+}
+
+/**
  * Resolve the ONNX runtime entry.
  *
  * A `peerDependencies` declaration only routes a bare specifier to an entry that exists in
@@ -130,17 +155,18 @@ export async function ensureHandwritingAssets(ctx) {
  * in that case; the launcher-provided context supplies the path.
  * @param ctx - Host context.
  * @returns the absolute module path to load in the worker.
- * @throws when neither location holds the runtime.
+ * @throws a `missing-dependency` error, in words a person can act on, when neither location
+ *   holds the runtime.
  */
 export function resolveOnnxRuntime(ctx) {
   const errors = []
   try {
-    return createRequire(import.meta.url).resolve('onnxruntime-node')
+    return runtimeBesidePlugin()
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
   }
   // Optional service: present only in a profile launched by dsh, so read it with ctx.get.
-  const profileDir = ctx.get('profileContext')?.dir
+  const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : undefined
   if (typeof profileDir === 'string' && profileDir !== '') {
     try {
       return createRequire(join(profileDir, 'package.json')).resolve('onnxruntime-node')
@@ -148,7 +174,63 @@ export function resolveOnnxRuntime(ctx) {
       errors.push(error instanceof Error ? error.message : String(error))
     }
   }
-  throw new Error(`onnxruntime-node is not installed for this profile (${errors.join('; ')})`)
+  // "Cannot find module 'onnxruntime-node'" names a resolver, not a problem a person can
+  // act on. The real situation: this plugin was linked into the profile as a directory, and
+  // DSH does not install a linked directory's dependencies. Say that, and what to run.
+  const error = new Error(
+    '手写识别需要的组件（onnxruntime-node）没有安装：手写笔记暂时只能保存为图片，不能识别成文字。'
+    + `最常见的原因是插件以目录链接的方式安装，DSH 不会替这种安装方式安装依赖。`
+    + `修复方法：在插件目录（${PACKAGE_DIR}）执行 ${DEPENDENCY_FIX}，然后重启 Harness；`
+    + '或者从「插件」页重新安装一次本插件。',
+  )
+  error.code = 'missing-dependency'
+  error.missing = 'onnxruntime-node'
+  error.detail = errors.join('; ')
+  throw error
+}
+
+/** The command that installs what a linked checkout lacks. */
+export const DEPENDENCY_FIX = 'pnpm install'
+
+/**
+ * Find out before the first stroke whether handwriting can run at all.
+ *
+ * Resolving the runtime costs nothing (no download, no worker), so the pad can ask as it
+ * opens. Until this existed the first sign of trouble was an English resolver error after
+ * the person had already written something and pressed "recognize".
+ * @param ctx - Host context, for the profile directory.
+ * @returns `{ missing, message, fix, directory }` when a component is missing, else null.
+ */
+export function handwritingDependencyProblem(ctx) {
+  if (handwritingWorker !== null) return null
+  // The path recorded earlier can stop existing: the components were removed under a running
+  // host (the pad was open, then the install was undone to try the button). Look again then.
+  if (handwritingState.modulePath !== '' && existsSync(handwritingState.modulePath)) return null
+  handwritingState.modulePath = ''
+  try {
+    handwritingState.modulePath = resolveOnnxRuntime(ctx)
+    // The component arrived since the last answer (the pad's install button, or a manual
+    // install): the earlier "missing" verdict must not keep the pad saying it is unavailable.
+    if (handwritingState.missing !== '') {
+      handwritingState.missing = ''
+      handwritingState.fix = ''
+      handwritingState.directory = ''
+      handwritingState.message = ''
+      if (handwritingState.phase === 'failed') handwritingState.phase = 'unprepared'
+    }
+    return null
+  } catch (error) {
+    if (error?.code !== 'missing-dependency') throw error
+    if (handwritingState.missing !== error.missing) {
+      ctx?.logger?.warn('meeting-room: handwriting runtime is missing: %s', error.detail)
+    }
+    handwritingState.phase = 'failed'
+    handwritingState.message = error.message
+    handwritingState.missing = error.missing
+    handwritingState.fix = DEPENDENCY_FIX
+    handwritingState.directory = PACKAGE_DIR
+    return { missing: error.missing, message: error.message, fix: DEPENDENCY_FIX, directory: PACKAGE_DIR }
+  }
 }
 
 /**
@@ -159,7 +241,8 @@ export function resolveOnnxRuntime(ctx) {
  */
 export function ensureHandwritingWorker(ctx) {
   if (handwritingWorker !== null) return handwritingWorker
-  if (handwritingState.modulePath === '') {
+  // Resolve again when nothing was recorded, or when what was recorded has been removed.
+  if (handwritingState.modulePath === '' || !existsSync(handwritingState.modulePath)) {
     handwritingState.modulePath = resolveOnnxRuntime(ctx)
   }
   const directory = handwritingDirectory()
@@ -254,6 +337,10 @@ export async function prepareHandwriting(ctx) {
   } catch (error) {
     handwritingState.phase = 'failed'
     handwritingState.message = error instanceof Error ? error.message : String(error)
+    // A missing component is reported with its fix, so the setup notice can say what to run.
+    handwritingState.missing = typeof error?.missing === 'string' ? error.missing : ''
+    handwritingState.fix = typeof error?.missing === 'string' ? DEPENDENCY_FIX : ''
+    handwritingState.directory = typeof error?.missing === 'string' ? PACKAGE_DIR : ''
   }
 }
 

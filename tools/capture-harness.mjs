@@ -14,7 +14,9 @@
  *   node <插件目录>/tools/capture-harness.mjs [插件目录] [场景,场景…]
  * 场景：happy（停一场再开一场、换对话再开一场）| micfail（麦克风被占用）| reload（录音中页面刷新）
  *       | switchaway（录音时切换到别的对话）| silent（只有绝对静音、巡检弹卡并换设备）
- *       | norec（有音频但识别不出字）　　默认全部。任一场景失败时退出码为 1。
+ *       | norec（有音频但识别不出字）| speechstuck（语音识别服务没有加载：说出原因而不是回到「未开始」）
+ *       | speechlate（语音输入组件没启用：启用后自动开始）| inkmissing（插件自己缺依赖：手写面板一打开就说明白）
+ *       　　默认全部。任一场景失败时退出码为 1。
  *
  * 本插件由博尔塔拉融媒体中心媒体传播与认知重点实验室制作。
  * 制作人：杨道泉　邮箱：yangdaoquan@qq.com
@@ -27,7 +29,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec'] = process.argv.slice(2)
+const [pluginDir = resolve(here, '..'), scenarioList = 'happy,micfail,reload,switchaway,silent,norec,speechstuck,speechlate,inkmissing'] = process.argv.slice(2)
 // The stand-ins are not dependencies of this package: they are resolved from wherever the
 // command is run, so a scratch directory can hold them without touching the plugin.
 const scratchRequire = createRequire(join(process.cwd(), 'package.json'))
@@ -65,14 +67,42 @@ const fakeSpeech = {
   snapshot: () => ({ providers: [{ id: 'fake', preparation: { phase: 'ready' } }], selection: { providerId: 'fake', language: 'zh' } }),
   prepare() {},
 }
+/**
+ * The speech service as far as the host is concerned: `undefined` models a DSH whose
+ * `speechToText` never loaded (the situation behind "准备中… then 未开始").
+ */
+let speechService = fakeSpeech
+/** Stand-in for the plugin manager: what the voice-input bundle and its rows look like. */
+const speechManager = {
+  /** Whether the bundle is in the profile's selection. */
+  enabled: true,
+  /** Whether its rows are loaded (false models rows DSH refused to load). */
+  rowsActive: true,
+  enables: 0,
+  onEnable: null,
+  listBundles: async () => [{ name: '@deepseek-ai/dsh-experimental-voice-input-bundle', enabled: speechManager.enabled, version: '0.2.2-rc.5' }],
+  listPlugins: async () => [{ entryId: 'include:speech-to-text', moduleName: '@deepseek-ai/dsh-experimental-speech-to-text', enabled: speechManager.rowsActive, fiberPhase: speechManager.rowsActive ? 'active' : null }],
+  setBundleEnabled: async () => {
+    speechManager.enables += 1
+    speechManager.enabled = true
+    if (speechManager.onEnable !== null) await speechManager.onEnable()
+    return { application: 'applied', changed: true }
+  },
+}
 const hostCtx = {
   logger: { info() {}, warn() {}, error() {} },
   get(name) {
-    if (name === 'speechToText') return fakeSpeech
+    if (name === 'speechToText') return speechService
+    if (name === 'pluginManager') return speechManager
+    // The temporary DSH_HOME stands in for the profile directory. The Desktop launcher also
+    // hands the Host its bundled package manager; `inkmissing` supplies a stand-in for it.
+    if (name === 'profileContext') return { dir: home, packageManager: profileFacts.packageManager }
     if (name === 'sessionController') return { prompt: async () => {} }
     return undefined
   },
 }
+/** The launcher's package manager as the Desktop host would hand it over; absent by default. */
+const profileFacts = { packageManager: undefined }
 const handler = createHandler(hostCtx)
 
 const recordingFor = (sessionId) => [...meetings.values()].find((meeting) => meeting.sessionId === sessionId && meeting.audioHandle !== undefined)
@@ -113,6 +143,15 @@ class FakeAudioWorkletNode {
 }
 define('AudioContext', FakeAudioContext)
 define('AudioWorkletNode', FakeAudioWorkletNode)
+// jsdom ships no 2D canvas: without a context the handwriting pad throws while redrawing.
+// The pad only needs the drawing calls not to fail, so every method is a no-op.
+window.HTMLCanvasElement.prototype.getContext = function getContext() {
+  const context = new Proxy({}, {
+    get: (target, key) => (typeof target[key] === 'undefined' ? () => {} : target[key]),
+    set: (target, key, value) => { target[key] = value; return true },
+  })
+  return context
+}
 URL.createObjectURL = () => 'blob:fake'
 URL.revokeObjectURL = () => {}
 Object.defineProperty(window.navigator, 'mediaDevices', {
@@ -531,6 +570,130 @@ const scenarios = {
     await view.unmount()
     await setCaptureTiming(10)
     await bridgeFetch('/meeting-room/transcript', { method: 'POST', body: JSON.stringify({ captureWindowSeconds: 20 }) })
+  },
+
+  /**
+   * 用户原话：点「开始记录」出现「正在准备语音识别…」，几秒后变回「未开始」。
+   * 根因不是模型没下载，而是语音识别服务没有加载：语音输入组件已启用，但 profile 里留着
+   * 一份旧版本副本，被 DSH 拒绝加载。面板必须说出这个原因，而不是无声地回到「未开始」。
+   */
+  async speechstuck() {
+    const page = loadPage()
+    speechService = undefined
+    speechManager.enabled = true
+    speechManager.rowsActive = false
+    speechManager.enables = 0
+    const stale = join(home, 'node_modules', '@deepseek-ai', 'dsh-experimental-speech-to-text')
+    await fs.mkdir(stale, { recursive: true })
+    await fs.writeFile(join(stale, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-experimental-speech-to-text', version: '0.2.0-rc.2' }), 'utf8')
+    try {
+      sessions.ensureMeetingForSession(hostCtx, { id: 'session-stuck', header: { createdAt: Date.now() } })
+      const view = await page.mount('session-stuck')
+      await sleep(600)
+      const live = await askToRecord('session-stuck', '语音识别服务没有加载时的一次开始', false)
+      expect(live === null, '服务没有加载时不会开始录音')
+      await sleep(800)
+      const text = view.host.textContent
+      expect(text.includes('0.2.0-rc.2') && text.includes('0.2.2-rc.5'), '面板说出「配置里的版本与当前 DSH 不一致」')
+      expect(text.includes('出错'), '失败原因显示在面板上，不再被帮助提示挡住')
+      expect(speechManager.enables === 0, '组件已经启用时不再重复启用')
+      const trace = await fs.readFile(join(home, 'meeting-room', 'speech.log'), 'utf8').catch(() => '')
+      expect(trace.includes('service-missing') && trace.includes('stale-copy'), '诊断结果写进了 speech.log')
+      log('   面板：', panelState(view.host))
+      await view.unmount()
+    } finally {
+      speechService = fakeSpeech
+      speechManager.rowsActive = true
+      await fs.rm(join(home, 'node_modules'), { recursive: true, force: true })
+    }
+  },
+
+  /** 语音输入组件没启用：启用后要等一会儿服务才出现，之后录音自己开始。 */
+  async speechlate() {
+    const page = loadPage()
+    speechService = undefined
+    speechManager.enabled = false
+    speechManager.rowsActive = false
+    speechManager.enables = 0
+    speechManager.onEnable = async () => {
+      await sleep(3000)
+      speechService = fakeSpeech
+      speechManager.rowsActive = true
+    }
+    try {
+      await recordAndStop(page, 'session-late', '启用语音输入之后的第一场')
+      expect(speechManager.enables === 1, '组件没启用时只启用一次')
+    } finally {
+      speechManager.onEnable = null
+    }
+  },
+
+  /**
+   * 以目录链接方式安装时插件自己声明的依赖没有装（onnxruntime-node、pinyin-pro）。
+   * 复现台里的插件目录没有 node_modules，临时的 profile 里也没有，正是这种情况。
+   * 以前唯一的迹象是写完字点「识别为文字」后一句英文的找不到模块。
+   */
+  async inkmissing() {
+    // 这台机器可能已经在插件目录里装过依赖（点过安装按钮，或手动执行过 pnpm install）。
+    // 让「插件目录旁边」这一次查找落空，这个场景才能稳定复现缺少依赖的状态。
+    const { setRuntimeBesidePluginLookup } = await import(pathToFileURL(join(pluginDir, 'host-handwriting.js')).href)
+    setRuntimeBesidePluginLookup(() => { throw new Error('not installed beside this plugin (harness)') })
+    const { setPinyinBesidePluginLookup } = await import(pathToFileURL(join(pluginDir, 'host-tools.js')).href)
+    setPinyinBesidePluginLookup(() => { throw new Error('not installed beside this plugin (harness)') })
+    const page = loadPage()
+    sessions.ensureMeetingForSession(hostCtx, { id: 'session-ink', header: { createdAt: Date.now() } })
+    const view = await page.mount('session-ink')
+    const opened = await click(view.host, '手写笔记')
+    expect(opened, '面板上有「手写笔记」入口')
+    const explained = await waitFor(() => (view.host.textContent.includes('手写识别暂时用不了') ? true : null), 6000, '手写面板说明手写识别用不了')
+    if (explained !== true) log('   面板上的按钮：', buttons(view.host).map((button) => `${button.textContent.trim()}${button.disabled ? '(停用)' : ''}`).join(' | '))
+    expect(explained === true, '一打开手写面板就说明手写识别用不了，不用等到写完字点识别')
+    const text = view.host.textContent
+    expect(text.includes('pnpm install') && text.includes('cd "'), '说明里带着修复命令和插件目录')
+    expect(text.includes('术语订正需要的组件也没有安装'), '拼音组件也缺失时一并说明')
+    const recognize = buttonByText(view.host, '识别为文字')
+    expect(recognize !== undefined && recognize.disabled === true, '缺组件时「识别为文字」按钮停用')
+    // 一键安装：替身的 pnpm 不碰真实的插件目录，只在临时的 profile 目录里放上手写运行库的空壳，
+    // 然后照常输出一行进度并以 0 退出——宿主复查时就能在 profile 目录里解析到它。
+    const fakePnpm = join(home, 'fake-pnpm.mjs')
+    const fakeLog = join(home, 'fake-pnpm.log')
+    await fs.writeFile(fakePnpm, [
+      "import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'",
+      "import { join, dirname } from 'node:path'",
+      "import { fileURLToPath } from 'node:url'",
+      "const here = dirname(fileURLToPath(import.meta.url))",
+      "appendFileSync(join(here, 'fake-pnpm.log'), process.argv.slice(2).join(' ') + '\\n')",
+      "console.log('Progress: resolved 2, downloaded 2, added 2')",
+      "const target = join(here, 'node_modules', 'onnxruntime-node')",
+      "mkdirSync(target, { recursive: true })",
+      "writeFileSync(join(target, 'package.json'), JSON.stringify({ name: 'onnxruntime-node', version: '0.0.0-test', main: 'index.js' }))",
+      "writeFileSync(join(target, 'index.js'), '')",
+    ].join('\n'), 'utf8')
+    profileFacts.packageManager = { command: process.execPath, args: [fakePnpm], env: {} }
+    try {
+      const installButton = buttonByText(view.host, '安装缺少的组件')
+      expect(installButton !== undefined, '说明里有「安装缺少的组件」按钮')
+      const clicked = await click(view.host, '安装缺少的组件')
+      expect(clicked, '点得动「安装缺少的组件」')
+      const installed = await waitFor(() => (view.host.textContent.includes('缺少的组件已经安装') ? true : null), 12000, '装完之后说明换成确认')
+      if (installed !== true) {
+        const start = view.host.textContent.indexOf('修复方法')
+        log('   说明卡片现在显示：', JSON.stringify(view.host.textContent.slice(start, start + 400)))
+      }
+      expect(installed === true, '装完之后：说明卡片换成「已经安装」，并提醒术语订正要重启才生效')
+      expect(view.host.textContent.includes('重启 Harness'), '提醒术语订正的拼音组件要重启才生效')
+      expect(!view.host.textContent.includes('手写识别暂时用不了'), '装完之后「手写识别暂时用不了」的说明消失')
+      expect((await fs.readFile(fakeLog, 'utf8')).trim() === 'install --ignore-scripts --reporter=append-only --config.confirm-modules-purge=false --config.auto-install-peers=false', '按钮执行的是固定的 install 命令')
+      // Nothing is drawn, so the button stays disabled for that reason; what must be gone is
+      // the "unavailable" reason it carried while the component was missing.
+      const after = buttonByText(view.host, '识别为文字')
+      expect(after !== undefined && after.getAttribute('title') !== '手写识别暂时用不了', '装完之后「识别为文字」不再因为缺组件而停用')
+    } finally {
+      profileFacts.packageManager = undefined
+      setRuntimeBesidePluginLookup(null)
+      setPinyinBesidePluginLookup(null)
+    }
+    await view.unmount()
   },
 }
 
